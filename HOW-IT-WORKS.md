@@ -816,6 +816,7 @@ instead of the fixture they describe.
 | Step is aborted                            | skip the projection pass                                            | A cancelled step must not mutate the session.                                       |
 | The projection pass throws                 | warn, continue the step                                             | A repair plugin must never be the thing that breaks a request.                      |
 | The command registry refuses `/heal`       | warn, keep every patch                                              | `/heal` is a convenience, not a repair path.                                        |
+| The host refuses a listener                | warn, keep every patch                                              | A leaked patch would heal requests for a plugin the host reported as failed.        |
 | `/heal`'s repair pass throws               | return an `error` outcome                                           | The operator asked for a report; a report is what they get.                         |
 | A rule throws                              | propagates                                                          | A half-repaired request is worse than a loud failure.                               |
 | A rule returns garbage                     | the engine overwrites coordinates; unknown shapes yield `undefined` | A rule must survive a vocabulary it was not written against.                        |
