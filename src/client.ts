@@ -65,7 +65,7 @@ export const STRINGS: {
     invalid: 'Not a value this field accepts',
     title: 'Heal',
     description:
-      'Repairs malformed tool-call blocks in the outbound DSH model request, so one degenerate generation cannot permanently poison a session.',
+      'Prevents and repairs malformed tool calls in DSH sessions, so one degenerate generation cannot permanently poison a session.',
     groupStrategy: 'Fail-Safe Strategy',
     groupRules: 'Repair Rules',
     modeLabel: 'Operating mode',
@@ -91,7 +91,7 @@ export const STRINGS: {
     overridden: '已覆盖',
     invalid: '不是该字段接受的值',
     title: 'Heal',
-    description: '修复发往模型的畸变工具调用，防止一次坏生成永久损坏会话。',
+    description: '在 DSH 会话中预防并修复畸变的工具调用，避免一次坏生成永久损坏会话。',
     groupStrategy: '策略与运行模式',
     groupRules: '自愈规则',
     modeLabel: '运行模式',

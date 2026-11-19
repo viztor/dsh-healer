@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Heal",
-    "description": "修复发往模型的畸变工具调用，防止一次坏生成永久损坏会话。",
+    "description": "在 DSH 会话中预防并修复畸变的工具调用，避免一次坏生成永久损坏会话。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
