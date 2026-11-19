@@ -77,7 +77,7 @@ export const STRINGS: {
     valueOff: 'Off',
     dropEmptyToolNamesLabel: 'Clean empty tool names',
     dropEmptyToolNamesHint:
-      'Drops tool calls with missing or empty name strings produced by assembler defects.',
+      'Drops tool calls with missing or empty name strings, whether fabricated by the assembler or emitted by the model.',
     dropOrphanedResultsLabel: 'Clean orphaned tool results',
     dropOrphanedResultsHint: 'Drops tool results whose corresponding tool calls were removed.',
   },
@@ -102,7 +102,8 @@ export const STRINGS: {
     valueCheck: '仅检测记录 (Check)',
     valueOff: '关闭 (Off)',
     dropEmptyToolNamesLabel: '清理空工具调用名',
-    dropEmptyToolNamesHint: '自动清理因 assembler 缺陷生成的空名称工具调用（name: ""）。',
+    dropEmptyToolNamesHint:
+      '清理名称为空或缺失的工具调用，无论它来自 assembler 缺陷还是模型自身输出。',
     dropOrphanedResultsLabel: '清理孤立工具结果',
     dropOrphanedResultsHint: '自动清理缺少对应 tool-call 的工具返回值，避免模型上下文错乱。',
   },
