@@ -636,7 +636,7 @@ N9/N10/N11 (separate test files), N2/N15.
 | N18 · plugin apply                 | **done**    | `src/index.ts`, `applyWith` + `apply`                                                                                                                                                                                             |
 | N19 · integration, both call paths | **done**    | `test/integration.test.ts` against the real `LlmRuntime.prototype`                                                                                                                                                                |
 | N20 · live session replay          | **done**    | `test/replay.test.ts`; fixtures asserted byte-identical                                                                                                                                                                           |
-| G1 · release gate                  | **done**    | 763 tests (761 passing, 2 skipped); 71/71 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                         |
+| G1 · release gate                  | **done**    | 764 tests (762 passing, 2 skipped); 72/72 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                         |
 | N21 · upstream handoff             | **done**    | `upstream/REPORT.md` + `upstream/assembler-fix.ts`; the fix is verified against the real package by `scripts/verify-upstream-fix.ts`, which proves the defect reproduces before the fix and never writes to the live installation |
 
 ### Defects found and fixed during implementation
@@ -681,7 +681,7 @@ Added:
 
 | Technique              | Where                         | Result                                                                         |
 | ---------------------- | ----------------------------- | ------------------------------------------------------------------------------ |
-| Mutation testing       | `scripts/mutate.ts`           | **71/71 mutants caught** — each breaks one invariant and the suite must go red |
+| Mutation testing       | `scripts/mutate.ts`           | **72/72 mutants caught** — each breaks one invariant and the suite must go red |
 | Property / fuzz        | `test/fuzz.test.ts`           | 400 seeded malformed histories × 11 invariants                                 |
 | Scale and concurrency  | `test/scale.test.ts`          | 1,200-message history, linearity, in-flight isolation                          |
 | Engine replace path    | `test/engine-replace.test.ts` | the path no shipped default reaches                                            |
@@ -776,6 +776,6 @@ interleaved, dropping the interleaved content instead of moving it, reversing th
 blocks instead of the calls-to-the-end reorder (caught by the rule matrix), and
 building the id index eagerly for every rule (caught by the scale gate).
 
-**Counts.** 71/71 mutants; 763 tests (761 passing, 2 skipped). No live 400→200 was
+**Counts.** 72/72 mutants; 764 tests (762 passing, 2 skipped). No live 400→200 was
 run for this shape — the diagnosis is offline, from the persisted error text and
 the reconstructed wire body — see TESTPLAN §3v and C10.

@@ -647,6 +647,14 @@ const MUTATIONS: readonly Mutation[] = [
     replace: '      true &&\n      diagnostics.projectionHook !== false;',
     caughtBy: 'executeHealCommand · doctor: fails loudly when the cause-level patch is missing',
   },
+  {
+    name: 'apply: never sync the assembler on a /heal mode change',
+    file: 'src/index.ts',
+    find: '      syncAssembler(m);',
+    replace: '      void m;',
+    caughtBy:
+      'apply · the cause-level patch follows the mode: arms and disarms through /heal auto on and auto off',
+  },
 ];
 
 /**

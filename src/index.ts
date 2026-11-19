@@ -589,6 +589,9 @@ export async function apply(
     getMode: () => handle.mode as HealMode,
     setMode: (m) => {
       handle.setMode?.(m);
+      // The cause-level patch follows the mode here too: `/heal auto on` from a
+      // `check` boot must start dropping blocks, and `auto off` must stop.
+      syncAssembler(m);
       logger.info(`dsh-healer: mode changed to "${m}" via /heal command`);
     },
     activeRules: () => armedRules(),

@@ -109,7 +109,7 @@ The package has no runtime dependencies, and Node ≥24 runs the TypeScript sour
 
 - `./node_modules/.bin/vp run ci` — `vp check`, all three typechecks, the suite, and the upstream sandbox check.
 - `./node_modules/.bin/vp run test:upstream` — runs `scripts/verify-upstream-fix.ts`, so the tracked upstream fix cannot drift from what was tested.
-- `./node_modules/.bin/vp run test:mutation` — the mutation gate; 71/71 mutants must be caught.
+- `./node_modules/.bin/vp run test:mutation` — the mutation gate; 72/72 mutants must be caught.
 - `./node_modules/.bin/vp test` — the suite alone. `vp` is not on `PATH`; use the local binary.
 
 </details>

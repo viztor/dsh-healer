@@ -1147,6 +1147,31 @@ describe('apply · the cause-level patch follows the mode', () => {
     assert.equal(marker(assembler), undefined);
     disposer();
   });
+
+  it('arms and disarms through /heal auto on and auto off', async () => {
+    // `/heal auto on` from a `check` boot must start dropping blocks, and
+    // `auto off` must stop — the command changes the mode, so the patch follows.
+    const host = createHost();
+    const assembler = fakeAssemblerPrototype();
+    const disposer = await apply(
+      host.ctx,
+      { mode: 'check' },
+      {
+        markers: fakeMarkers(),
+        assemblerPrototype: assembler,
+      },
+    );
+
+    assert.equal(marker(assembler), undefined, 'check mode does not install it');
+
+    host.commandDefinition!.handler({ rawInput: 'auto on' });
+    assert.notEqual(marker(assembler), undefined, 'auto on installs it');
+
+    host.commandDefinition!.handler({ rawInput: 'auto off' });
+    assert.equal(marker(assembler), undefined, 'auto off removes it');
+
+    disposer();
+  });
 });
 
 describe('apply · a refusing command registry', () => {
