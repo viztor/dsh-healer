@@ -10,6 +10,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'vite-plus/test';
 
 import { ConfigError, DEFAULT_CONFIG, healerOptions, resolveConfig } from '../src/config.ts';
+import { enabledRuleIds } from '../src/engine.ts';
+import { DEFAULT_RULES } from '../src/rules/index.ts';
 
 describe('resolveConfig', () => {
   it('returns the defaults for absent settings', () => {
@@ -94,5 +96,74 @@ describe('resolveConfig · additional guards', () => {
   it('keeps options alongside enabled', () => {
     const config = resolveConfig({ rules: { r: { enabled: false, options: null } } });
     assert.deepEqual(config.rules.r, { enabled: false, options: null });
+  });
+});
+
+describe('resolveConfig · legacy rule booleans', () => {
+  /**
+   * `0.1.0` published these two toggles and rendered them in the settings card,
+   * and nothing read them: turning "Clean empty tool names" off left the
+   * `tool-call-name` rule running. The card is the only place an operator can see
+   * the switch, so an inert switch is worse than a missing one.
+   */
+  it('folds the published toggles into the rule each one controls', () => {
+    const config = resolveConfig({ dropEmptyToolNames: false, dropOrphanedResults: false });
+    assert.deepEqual(config.rules['tool-call-name'], { enabled: false });
+    assert.deepEqual(config.rules['orphan-tool-result'], { enabled: false });
+  });
+
+  it('lets an explicit rules entry win over the legacy toggle', () => {
+    const config = resolveConfig({
+      dropEmptyToolNames: false,
+      rules: { 'tool-call-name': { enabled: true } },
+    });
+    assert.deepEqual(config.rules['tool-call-name'], { enabled: true });
+  });
+
+  it('never pins a rule on: an enabled toggle is inert, not an override', () => {
+    // The formal schema carries `.default(true)`, so the host normalises
+    // "untouched" to `true`. Folding that into `rules` would freeze today's
+    // default into every operator's config.
+    assert.deepEqual(resolveConfig({ dropEmptyToolNames: true }).rules, {});
+    assert.deepEqual(
+      resolveConfig({ dropEmptyToolNames: true, dropOrphanedResults: true }).rules,
+      {},
+    );
+  });
+
+  it('does not change which rules are armed while a toggle is left on', () => {
+    const armed = (raw: unknown) =>
+      enabledRuleIds(DEFAULT_RULES, healerOptions(resolveConfig(raw)));
+    assert.deepEqual(armed({ dropEmptyToolNames: true, dropOrphanedResults: true }), armed({}));
+  });
+
+  it('rejects a non-boolean toggle', () => {
+    assert.throws(() => resolveConfig({ dropEmptyToolNames: 'no' }), ConfigError);
+    assert.throws(() => resolveConfig({ dropOrphanedResults: 0 }), ConfigError);
+  });
+
+  it('maps every toggle onto a rule this build ships', () => {
+    const config = resolveConfig({ dropEmptyToolNames: false, dropOrphanedResults: false });
+    const known = new Set(DEFAULT_RULES.map((rule) => rule.id));
+    for (const ruleId of Object.keys(config.rules)) {
+      assert.equal(known.has(ruleId), true, `${ruleId} is not a shipped rule id`);
+    }
+  });
+});
+
+describe('resolveConfig · unknown top-level keys', () => {
+  it('rejects a misspelt key instead of silently defaulting', () => {
+    assert.throws(() => resolveConfig({ modee: 'check' }), ConfigError);
+    assert.throws(() => resolveConfig({ mode: 'check', nope: 1 }), ConfigError);
+  });
+
+  it('names the offending key and the accepted ones', () => {
+    assert.throws(
+      () => resolveConfig({ modee: 'check' }),
+      (error: unknown) => {
+        const message = (error as Error).message;
+        return message.includes('modee') && message.includes('mode');
+      },
+    );
   });
 });

@@ -1,10 +1,21 @@
 /**
- * Client-side settings card and UI bundle for DSH Web GUI.
+ * Typed mirror of the client-side settings card.
  *
- * Registers the configuration card into slot `plugins.bundle.config`, providing:
+ * The Web GUI loads `lib/client.js`, a hand-written bundle that `scripts/build.ts`
+ * deliberately preserves. This module carries the same dictionaries, field
+ * metadata, group layout and `inject` list so they can be typed, unit-tested and
+ * reviewed — and `test/client.test.ts` loads the shipped bundle and asserts the
+ * two agree, because a divergence here changes nothing a user sees and fails
+ * nothing on its own.
+ *
+ * The card provides:
  *   - Operating mode segmented control (Fail-Safe, Proactive, Check, Off)
- *   - Granular repair rule switches (empty tool names, orphaned results)
+ *   - Two repair switches, legacy aliases for the `tool-call-name` and
+ *     `orphan-tool-result` rules
  *   - Bilingual i18n dictionaries for English and Simplified Chinese
+ *
+ * Editing the card's behaviour means editing `lib/client.js`; editing its data
+ * means editing both, or the sync test fails.
  *
  * @module dsh-healer/client
  */

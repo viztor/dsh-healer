@@ -146,6 +146,10 @@ export function countRoles(messages: readonly SessionMessage[]): Readonly<Record
 export interface SessionInvariants {
   readonly emptyNames: number;
   readonly malformedCalls: number;
+  /** Calls the next message never answers (a strict provider's 400). */
+  readonly unansweredCalls: number;
+  /** Assistant turns whose tool calls are not a contiguous final run. */
+  readonly interleavedMessages: number;
   readonly strandedResults: number;
 }
 
@@ -157,11 +161,23 @@ export interface SessionInvariants {
  * independent implementation that nobody tests is just a second opinion nobody
  * verified, so this is exported and covered by `test/session-invariants.test.ts`.
  *
- * The three are not equivalent, and the difference matters:
+ * The four are not equivalent, and the difference matters:
  *
  *   - `emptyNames` — an assistant tool call with no name. **The plugin's subject.**
  *     Fatal on the wire; the live acceptance run confirms 400 for Anthropic
  *     Messages. `tool-call-name` repairs it.
+ *   - `unansweredCalls` — an assistant tool call that the next message does not
+ *     answer. **The plugin's subject**: a strict provider rejects it with
+ *     "`tool_use` ids were found without `tool_result` blocks immediately after".
+ *     `orphan-tool-call` repairs it. A call run that reaches the *end* of the
+ *     history is not counted — it may still be in flight, which is exactly the
+ *     rule's tail guard.
+ *   - `interleavedMessages` — an assistant turn with a text/reasoning block after
+ *     a tool call. **The plugin's subject**: the native DeepSeek route rejected the
+ *     real incident's wire body with "`tool_use` ids were found without
+ *     `tool_result` blocks immediately after" even though the next message paired
+ *     both ids — the turn interleaved the two calls around a text block.
+ *     `tool-call-order` repairs it by moving the calls into one final run.
  *   - `strandedResults` — a tool result answering a call absent from the request.
  *     **Also the plugin's subject**, though protocol-dependent: Anthropic Messages
  *     accepts it, OpenAI-compatible protocols reject it by contract (TESTPLAN §3l).
@@ -203,5 +219,71 @@ export function auditInvariants(messages: readonly unknown[]): SessionInvariants
     if (typeof reference !== 'string' || reference.length === 0) continue;
     if (!ids.has(reference)) strandedResults += 1;
   }
-  return { emptyNames, malformedCalls, strandedResults };
+  return {
+    emptyNames,
+    malformedCalls,
+    unansweredCalls: countUnansweredCalls(messages),
+    interleavedMessages: countInterleavedMessages(messages),
+    strandedResults,
+  };
+}
+
+/**
+ * Count calls with no answer in the message that follows.
+ *
+ * Written against indices rather than by reusing the rule, for the same
+ * independence reason. A trailing run is skipped: an unanswered call at the
+ * transcript boundary may still be executing.
+ */
+function countUnansweredCalls(messages: readonly unknown[]): number {
+  let unanswered = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    const msg = (messages[index] ?? {}) as MessageFields;
+    if (msg.role !== 'assistant') continue;
+    const calls: string[] = [];
+    for (const block of msg.content ?? []) {
+      if (block?.type !== 'tool-call') continue;
+      if (typeof block.id === 'string' && block.id.length > 0) calls.push(block.id);
+    }
+    if (calls.length === 0) continue;
+
+    const answered = new Set<string>();
+    let end = index + 1;
+    for (; end < messages.length; end += 1) {
+      const next = (messages[end] ?? {}) as MessageFields;
+      if (next.role !== 'tool') break;
+      if (typeof next.toolCallId === 'string' && next.toolCallId.length > 0) {
+        answered.add(next.toolCallId);
+      }
+    }
+    if (end >= messages.length) continue;
+    for (const callId of calls) if (!answered.has(callId)) unanswered += 1;
+  }
+  return unanswered;
+}
+
+/**
+ * Count assistant turns whose tool calls are not a contiguous final run.
+ *
+ * A reorder-only repair, so the audit counts messages rather than blocks: that is
+ * exactly one finding per message in the rule.
+ */
+function countInterleavedMessages(messages: readonly unknown[]): number {
+  let interleaved = 0;
+  for (const message of messages) {
+    const msg = (message ?? {}) as MessageFields;
+    if (msg.role !== 'assistant') continue;
+    let sawCall = false;
+    for (const block of msg.content ?? []) {
+      if (block?.type === 'tool-call') {
+        sawCall = true;
+        continue;
+      }
+      if (sawCall) {
+        interleaved += 1;
+        break;
+      }
+    }
+  }
+  return interleaved;
 }

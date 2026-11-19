@@ -162,6 +162,71 @@ describe('patch wrapper', () => {
     assert.equal(markers.isMarked(seen[0]), false);
   });
 
+  it('never heals an auxiliary call, even in mode: heal', () => {
+    // The seam is host-wide: the auto-review reviewer, session titles and
+    // compaction all reach it. Each sets a `purpose`; the agent loop does not.
+    // A rewrite of the reviewer's request breaks its JSON decision protocol, so
+    // the wrapper must forward it untouched.
+    const seen: StreamOptions[] = [];
+    const original = function (this: unknown, options: StreamOptions) {
+      seen.push(options);
+      return 'stream';
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'heal',
+    );
+
+    const auxiliary: StreamOptions = { ...dirtyOptions, purpose: 'auto-review' };
+    const result = wrapped(auxiliary);
+
+    assert.equal(result, 'stream');
+    assert.equal(seen[0], auxiliary, 'an auxiliary request must be forwarded by identity');
+    assert.equal(
+      seen[0]!.messages[0]!.content.length,
+      1,
+      'the healer must not run over an auxiliary request',
+    );
+  });
+
+  it('never consults the healer for an auxiliary call in mode: check', () => {
+    let consulted = 0;
+    const heal = (messages: readonly MessageLike[]) => {
+      consulted += 1;
+      return { messages };
+    };
+    const wrapped = wrapStreamWithRegistration(
+      function () {
+        return 'stream';
+      },
+      heal,
+      fakeMarkers(),
+      'check',
+    );
+
+    wrapped({ ...dirtyOptions, purpose: 'session-title' });
+    assert.equal(consulted, 0, 'check mode must not inspect an auxiliary request either');
+  });
+
+  it('still heals a request that carries no purpose (the agent loop)', () => {
+    const seen: StreamOptions[] = [];
+    const original = function (this: unknown, options: StreamOptions) {
+      seen.push(options);
+      return 'stream';
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'heal',
+    );
+
+    wrapped(dirtyOptions);
+    assert.notEqual(seen[0], dirtyOptions, 'the agent loop request is still healed');
+  });
+
   it('forwards `this` and `prepared` untouched', () => {
     const receiver = { tag: 'runtime' };
     let seenThis: unknown;

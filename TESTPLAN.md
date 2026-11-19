@@ -4,8 +4,10 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 515 tests, 46/46 mutations caught, 99.4% lines / 97.4% branches,
-upstream fix verified against the real harness.**
+**Headline: 716 tests (714 passing, 2 skipped), 54/54 mutations caught, upstream
+fix verified against the real harness.** The line and branch figures in §1 were
+measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
+needs `@vitest/coverage-v8`, which is not a dependency of this package).
 
 ---
 
@@ -41,29 +43,45 @@ most here.
 | `src/rules/*`            | 100.00    | 100.00    | 100.00    | —                               |
 | **all**                  | **99.44** | **96.39** | **96.63** |                                 |
 
-### 2.2 Mutation testing — 46/46 caught
+### 2.2 Mutation testing — 54/54 caught
 
-`node scripts/mutate.mjs` breaks one invariant at a time in a throwaway copy and
-asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.mjs --list` prints
+`node scripts/mutate.ts` breaks one invariant at a time in a throwaway copy and
+asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.ts --list` prints
 the number the gate actually applies, and a test walks every documented figure in
 `README.md`, `TESTPLAN.md`, `WORKFLOW.md` and `HOW-IT-WORKS.md` against it. Three
 documents carried three different stale numbers when this was added — 26, 39 and 46
 for a gate with 46 — because a number in prose is only updated by someone who reads
 it as a number.
 
-The 46 mutants cover:
+The 54 mutants cover:
 
 - **Identity**: returning a copy instead of the input reference; cloning on the
   clean path.
 - **Phase order**: letting a message rule see the pre-content-phase list.
+- **The message-phase cascade**: hiding an earlier rule's replacement from a later
+  rule, so the stranded result survives the first pass.
+- **Zero copy**: building the surviving-id index eagerly for every message rule,
+  instead of once per pass on demand.
+- **The reorder**: treating a standard text-then-calls turn as interleaved, dropping
+  the interleaved content instead of moving it, and reversing the blocks instead of
+  the calls-to-the-end reorder.
 - **Precedence**: letting a replace beat a drop; consulting rules after a drop.
 - **Scoping**: ignoring role scope; ignoring the enablement override.
 - **Accounting**: shifting a reported coordinate.
 - **The seam**: never re-marking; forwarding a bare array instead of the options
   object; swallowing a missing seam; double-wrapping; not restoring on dispose;
   accepting a foreign prototype.
-- **Every rule's decisive branch**, including the ones that ship disabled.
+- **Every rule's decisive branch**, including the ones that ship disabled — and,
+  for `orphan-tool-call`: judging a call still in flight (the tail guard), treating
+  an answered call as orphaned (the immediate window), and dropping the whole
+  message instead of just the call blocks.
 - **The narrowing helpers and the config guards.**
+
+The four mutants this pass added, by name: `rule/tool-call-order: treat a standard
+text-then-calls turn as interleaved`, `rule/tool-call-order: drop the interleaved
+content instead of moving it`, `rule/tool-call-order: reverse the blocks instead of
+the calls-to-the-end reorder`, and `engine: build the surviving-id index eagerly
+for every message rule`.
 
 Two of these were only caught after the audit found the tests were too weak (see
 §3), which is the whole point of running it.
@@ -242,7 +260,7 @@ The full analysis is in [`upstream/REPORT.md`](upstream/REPORT.md).
 A patch that has never been run is a guess, so the fix is verified:
 
 ```sh
-node scripts/verify-upstream-fix.mjs
+node scripts/verify-upstream-fix.ts
 ```
 
 It builds a sandbox from the installed package, **proves the sandbox reproduces
@@ -256,30 +274,43 @@ around.
 harness it reproduces the defect as evidence and **skips** the two spec cases with
 an explicit reason, so the suite never passes by restating current behaviour.
 
-## 3c. A deliberate non-decision: the plugin does not patch the assembler
+## 3c. The assembler patch: a reversed non-decision
 
-Now that the root-cause fix exists and is verified, the obvious next question is
-whether the plugin should apply it at runtime — patch `BlockAssembler.assemble()`
-so the poison is never written, rather than repairing the request afterwards.
+This section originally recorded a **deliberate non-decision**: the plugin would
+not patch `BlockAssembler`, because the defect belongs to `dsh-llm`, the blast
+radius was judged worse than the request-side repair, and the value was already
+captured.
 
-**Decision: no.** Three reasons, in order of weight:
+**Reversed 2026-11-13 (DECISIONS.md D-22).** Two facts changed the balance:
 
-1. **It is the wrong owner.** The defect is in `dsh-llm`, and a host plugin
-   patching another package's core assembly algorithm is a larger claim on
-   correctness than this plugin should make. The upstream patch is the right
-   home and it is ready.
-2. **The blast radius is worse.** The existing patch intercepts one method at the
-   request boundary and is a pure projection — it cannot change what is recorded.
-   Patching `assemble()` changes how the assistant message is built, which is
-   upstream of persistence, replay metadata, and truncation handling. A defect
-   there corrupts sessions rather than merely failing a request.
-3. **The value is already captured.** The request-side repair handles both new
-   and existing poison. Prevention would add a second global patch to gain
-   nothing that is not already covered, while adding a second way to fail.
+1. **The request-side repair is host-wide.** `streamWithRegistration` is the one
+   method every `llm.stream()` caller goes through, so the seam also ran on the
+   auto-review reviewer's request, the session-title request, and the compaction
+   request. The reviewer must receive exactly the request it built or its JSON
+   decision protocol breaks (D-21). The assembler patch has no such reach: it
+   changes only how a block that was never named is treated, and it never touches
+   a request, a message list, or a caller's options.
+2. **The cascade is the expensive part.** Dropping the empty-name call from the
+   request strands its tool result, which then needs a _whole-message_ drop — the
+   one repair the projection map cannot express, and therefore the only reason
+   the host-wide seam still exists. Dropping the block at assembly means the
+   cascade never starts.
 
-If the upstream fix lands, the plugin's `tool-call-name` rule stops firing on
-newly-produced poison but remains correct for model-emitted empty names and for
-histories poisoned before the fix — so the rule stays either way.
+The patch is installed on `BlockAssembler.prototype.assembled`, not `assemble`:
+`assemble` returns one block and has no way to express "no block", while
+`assembled` already owns the keep/drop decision (max-token truncation) and prunes
+the replay envelope in step. Extending that one decision keeps emitted blocks and
+replay metadata aligned.
+
+**Verification.** `test/assembler.test.ts` covers the pure decision (named,
+empty, whitespace-only, missing, non-string, non-tool-call blocks; max-token
+interaction; replay pruning and misalignment) and the install (idempotence,
+dispose, stale handle, missing method). `test/integration.test.ts` exercises the
+**real** `BlockAssembler`: a block with no name delta emits nothing, a named call
+survives, and `dispose` restores the fabricating behaviour.
+
+The upstream fix remains the right long-term home; the local patch is the
+narrowest way to stop the poison at its source while it is unavailable.
 
 ## 3d. Five defects found by reading, after the tests were already green
 
@@ -308,15 +339,16 @@ survived it.
 ## 3e. Real-history validation — the closest thing to the live check
 
 Every fixture in this repo is a handful of messages. The incident's real history
-is thousands. `scripts/audit-session.mjs` derives the provider-visible history
-from a real `session.v4.jsonl.zstd` and heals it, so the repair is exercised at
-the size and shape it will actually meet.
+is thousands. `scripts/audit-session.ts` derives the history from a real
+`session.v4.jsonl.zstd` (the fold is naive — surface replacements are not applied —
+which is valid for these logs, whose surface matches the linear fold) and heals
+it, so the repair is exercised at the size and shape it will actually meet.
 
 It prints only counts and coordinates — never message content — so its output is
 safe to paste into a report.
 
 ```
-node scripts/audit-session.mjs <session.v4.jsonl.zstd> [--verbose]
+node scripts/audit-session.ts <session.v4.jsonl.zstd> [--verbose]
 ```
 
 **A scanning step first confirmed the population.** Across **227** session logs
@@ -385,16 +417,17 @@ genuinely has no DSH acknowledges it explicitly:
 vp run test:no-harness        # DSH_HEAL_ALLOW_NO_HARNESS=1
 ```
 
-| condition                    | tests | result                            |
-| ---------------------------- | ----- | --------------------------------- |
-| harness present              | 515   | pass                              |
-| harness absent               | 427   | **fail**, naming what did not run |
-| harness absent, acknowledged | 426   | pass                              |
+| condition                    | tests                  | result                            |
+| ---------------------------- | ---------------------- | --------------------------------- |
+| harness present              | 716 (714 pass, 2 skip) | pass                              |
+| harness absent               | 427 (at the time)      | **fail**, naming what did not run |
+| harness absent, acknowledged | 426 (at the time)      | pass                              |
 
-(The counts are what these runs reported at the time. The resolver has since
-learned to search this installation's own store, not only the dlx cache, which is
-what CI has — so "harness absent" is now a property of the machine rather than of
-where the package happens to be cached.)
+(The harness-absent rows are what those runs reported at the time; the
+harness-present row is the current suite. The resolver has since learned to
+search this installation's own store, not only the dlx cache, which is what CI
+has — so "harness absent" is now a property of the machine rather than of where
+the package happens to be cached.)
 
 ## 3h. The two "unclosable" gaps were both closed
 
@@ -463,17 +496,26 @@ threw away a wrapper per message on the way there.
 Real history, 2 342 messages, one call immediately after a forced collection,
 bisected by rule set:
 
-| rules                               | bytes  | per message |
-| ----------------------------------- | ------ | ----------- |
-| none                                | 984    | 0.4         |
-| `tool-call-name` only (content)     | 1 648  | 0.7         |
-| `orphan-tool-result` only (message) | 83 864 | 35.8        |
-| both (the shipped set)              | 84 368 | 36.0        |
+| rules                                                      | bytes  | per message |
+| ---------------------------------------------------------- | ------ | ----------- |
+| none                                                       | 984    | 0.4         |
+| `tool-call-name` only (content)                            | 1 648  | 0.7         |
+| `orphan-tool-result` only (message)                        | 83 864 | 35.8        |
+| `tool-call-name` + `orphan-tool-result` (the set measured) | 84 368 | 36.0        |
 
-The engine itself is free, the content phase is free, and the **entire remaining
-cost is the surviving-tool-call id set** — an index the orphan rule needs to
-answer its question in one pass instead of a quadratic scan. It is a derived
-index, not a copy, and it is named here rather than left to be rediscovered.
+The table predates `tool-call-order` and the lazy id set: the rule makes one scan
+and allocates no array unless it reports, and the id set is built only when a rule
+reads it, so the shape of the result is unchanged — but the composite figure has
+not been re-measured. In this measurement the engine itself is free, the content
+phase is free, and the **entire remaining cost is the surviving-tool-call id set**
+— an index the orphan rule needs to answer its question in one pass instead of a
+quadratic scan. It is a derived index, not a copy, and it is named here rather
+than left to be rediscovered.
+
+The id set became a **lazy getter** because this gate caught the eager version:
+once a third message rule shipped, rebuilding it per rule pushed a clean pass over
+a tool-call history over budget. A mutant reinstates the eager build, and
+`test/scale.test.ts:284-303` is the gate that kills it.
 
 Timing on the same history: p50 clean `heal` **0.28 ms**, p50 poisoned **0.34 ms**.
 
@@ -565,7 +607,7 @@ Both environments now agree exactly — 470 tests, 468 passing — with and with
 ## 3m. The offline projection, checked against the harness's own
 
 Every offline claim in this file — the message counts, the cascade, the fix counts
-— rests on `scripts/session-history.mjs`. It is a **reimplementation** of the
+— rests on `scripts/session-history.ts`. It is a **reimplementation** of the
 harness's `deriveEventMessage`, written by reading the event shapes. Nothing was
 comparing the two.
 
@@ -634,7 +676,7 @@ This is the check that closes the loop. Everything else proves the repair agains
 fakes, against the real seam with a fake adapter, or against real histories
 offline. Here the provider itself decides.
 
-`scripts/live-acceptance.mjs`, against the real incident session (2 343 messages),
+`scripts/live-acceptance.ts`, against the real incident session (2 343 messages),
 a window centred on the defect, and Anthropic Messages served locally:
 
 ```
@@ -691,7 +733,7 @@ and enough surrounding history to be well-formed otherwise.
 ### Running it
 
 ```sh
-DSH_SESSION_LOG=<session.v4.jsonl.zstd> node scripts/live-acceptance.mjs
+DSH_SESSION_LOG=<session.v4.jsonl.zstd> node scripts/live-acceptance.ts
 ```
 
 It skips with an explanation when there is no session log, and it is deliberately
@@ -768,10 +810,10 @@ The broader point is the same one as §3n and §3p: a gate's coverage is a claim
 
 ## 3r. The script that produced every offline number was untested
 
-`scripts/audit-session.mjs` is where "2 343 provider-visible messages, 2 fixes
+`scripts/audit-session.ts` is where "2 343 messages, 2 fixes
 applied, PASS" comes from — the number quoted throughout this file. Its invariant
 check was an inline, unexported, untested function. Nineteen tests and three
-mutants later it is a tested export, `auditInvariants` in `session-history.mjs`.
+mutants later it is a tested export, `auditInvariants` in `session-history.ts`.
 
 It is deliberately an **independent** implementation from the rules, because its job
 is to cross-check them and sharing the code would make the check circular. That
@@ -805,7 +847,7 @@ The "one resolver" commit migrated five test files onto `resolveHarnessEntry`. I
 also silently dropped the environment overrides from one of them.
 
 `upstream-assembler.test.ts` used to honour `DSH_HEAL_ASSEMBLER_MODULE` and
-`DSH_LLM_MODULE`, which `scripts/verify-upstream-fix.mjs` sets to point the
+`DSH_LLM_MODULE`, which `scripts/verify-upstream-fix.ts` sets to point the
 specification at a patched sandbox copy. After the migration it ignored both, so the
 verifier applied the fix to the sandbox and then tested the live harness — and
 reported FAIL on a fix that works.
@@ -836,7 +878,7 @@ It is weaker than a behavioural test and is written down as such — the real co
 for those paths is the verifier itself. Verified by renaming one override and
 watching the guard fail.
 
-`scripts/verify-upstream-fix.mjs` also carried the **fourth** independent copy of the
+`scripts/verify-upstream-fix.ts` also carried the **fourth** independent copy of the
 store walk. It now uses the shared resolver too.
 
 ## 3u. A gap that was not a gap — adding the rule was the wrong fix
@@ -876,7 +918,7 @@ never produces is not incomplete, it is over-specified.
 
 ### What the report should say instead
 
-`scripts/audit-session.mjs` now separates the two:
+`scripts/audit-session.ts` now separates the two:
 
 - `emptyNames` and `strandedResults` are the plugin's **subject** — what the rules
   exist to repair. The verdict depends on them.
@@ -887,17 +929,56 @@ never produces is not incomplete, it is over-specified.
 
 ### The scope, stated
 
-This plugin repairs **provider-visible histories corrupted by the assembler**. The
-defects it exists for are the ones observed in the wild: a fabricated tool call with
-an empty name, and the stranded result that removing it would otherwise create. It
-does not handle arbitrary malformed input, and inventing rules for shapes the
-corruption cannot produce is scope creep dressed as thoroughness.
+This plugin repairs **provider-visible histories that a strict provider rejects**.
+The defects it exists for are the ones observed in the wild: an interleaved
+assistant turn (the reported 400, §3v), and — from the earlier incident — a
+fabricated tool call with an empty name plus the stranded result that removing it
+would otherwise create. It does not handle arbitrary malformed input, and
+inventing rules for shapes the corruption cannot produce is scope creep dressed as
+thoroughness.
 
-The orphan rule is the one place where the scope is deliberately a little wider than
-the observed incident: a stranded result is protocol-dependent rather than
-demonstrably fatal on the tested protocol (TESTPLAN §3l), so it is kept on the
-OpenAI-compatible contract and on history consistency, not on evidence from this
-machine.
+Two rules are deliberately a little wider than their evidence. `orphan-tool-result`
+is protocol-dependent rather than demonstrably fatal on the tested protocol (§3l),
+so it is kept on the OpenAI-compatible contract and on history consistency.
+`orphan-tool-call` addresses a class the corpus did not contain (0 closed-history
+instances): the same wording is provider-fatal when a result genuinely is absent,
+the repair is cheap and block-level, and leaving the next such 400 to manual
+recovery would be a worse trade. Neither has an observed live 400→200 pair (C10).
+
+## 3v. The reported interleaved-tool_use 400: diagnosed and repaired offline
+
+The reported failure is not a missing tool result. The failing session
+(`axisnomad`, id `946848c8-…`) persisted the 400 in three `assistant/attempt`
+events (seq 9036, 9051, 9063), each with its own request id — the reported one is
+`2bcd91b1-…` at seq 9051 — on the native DeepSeek Messages route. Reconstructing
+the request from the log prefix by applying the runtime's `projectToolUpdates`
+developer-message projection and then the adapter's own `serialize()` gives **968**
+wire messages, with the assistant turn holding `call_c0ab…` at **0-based wire
+index 615 — exactly the server's `messages.615`** — block `.2`; its content is
+`[thinking, tool_use, text, tool_use]` and the next wire message pairs **both**
+ids. The defect is the interleaved shape; the provider's wording points at the
+pairing.
+
+The evidence is layered, and none of it is a live 400→200:
+
+| layer               | what it proves                                                                                                                                                         | file                                                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| persisted log       | the exact 400 text and a request id, three times, in the durable log                                                                                                   | `assistant/attempt` seq 9036/9051/9063                                                                                |
+| wire reconstruction | 968 wire messages, the turn at 0-based index 615 matching `messages.615`; healing is one `tool-call-order:replace`, no drop, healed count still 968                    | `projectToolUpdates` + the adapter's `serialize()` over the cutoff prefix; `test/fixtures/interleaved-assistant.json` |
+| unit                | a standard text-then-calls turn is untouched; an interleaved turn is reordered as a permutation; idempotent; hostile shapes survive                                    | `test/rules/tool-call-order.test.ts`                                                                                  |
+| engine / replay     | one pass applies exactly the order fix through the shipped rules; both calls stay paired; the reordered message replays as provider-neutral history instead of failing | `test/engine-replace.test.ts:577-646`, `test/replay.test.ts:265-311`                                                  |
+| reactive            | the live hook projects the reorder and returns `{ kind: 'retry' }`                                                                                                     | `test/reactive.test.ts:306-334`                                                                                       |
+| audit               | `auditInvariants`/`/heal` count `interleavedMessages`; the real session audits `1 → 0` with `applied: 1`, `PASS`                                                       | `test/session-invariants.test.ts:202-235`, `test/command.test.ts:690-786`, `scripts/audit-session.ts`                 |
+| corpus              | 24 interleaved assistant messages in 6 sessions across 695 v4 logs; 0 closed-history unanswered calls                                                                  | installed-harness fold sweep                                                                                          |
+
+**The acceptance gap.** No live provider 400→200 was run for this class: the
+route/credentials were not exercised, and the reconstruction proves the _shape_ and
+the _repair_, not an endpoint's response. Unlike §3l there is no live pass here;
+the error is persisted in the log, so the diagnosis is not speculative. C10
+records the gap.
+
+The orphan class is **not** this incident (§3u, DECISIONS I.5): same error wording,
+but the reconstructed body paired both ids.
 
 ## 4. Testable but not tested — recommended
 
@@ -909,17 +990,18 @@ machine.
 
 ## 5. Cannot be tested here
 
-| #   | Cannot test                                        | Why not                                                                                                                                                                                                                                                                                                                                                                                                                                                | What would close it                                                                                     |
-| --- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| C1  | **That a real provider stops returning 400**       | Needs a live credentialed endpoint. The incident's 400s came from `antigravity` and `opencode`; reproducing them means sending a malformed request to a paid provider.                                                                                                                                                                                                                                                                                 | One live request per provider against the poisoned fixture. **Recommended as a manual pre-ship check.** |
-| C2  | **The exact wire bytes per provider**              | Would need each adapter plus network capture. `cross-model.test.ts` models the mapping, but that is our reimplementation, not the adapter's.                                                                                                                                                                                                                                                                                                           | Adapter-level golden tests in `dsh-llm-pi-ai`, upstream.                                                |
-| C3  | **That the assembler stops fabricating the block** | That is the upstream defect. This plugin cleans up after it; it cannot fix or test the cause.                                                                                                                                                                                                                                                                                                                                                          | The upstream patch in `BlockAssembler.assemble()`.                                                      |
-| C4  | **A real DSH session end to end**                  | **Closed by §3l, with one honest caveat.** A real provider now rejects the poisoned history (400) and accepts the healed one (200), with the empty tool name isolated as the fatal defect. Still not exercised: the real agent loop and session store driving the request, as opposed to the plugin's own output being sent. The cordis-Context test, the real-prototype integration test, and the loader's patch composition cover the mounting path. | None required.                                                                                          |
-| C5  | **HMR / double-`apply` under the real loader**     | The loader's _reload_ path is not reproducible in a unit test. **Partly closed:** two loads of the same plugin through a real context are asserted to produce one wrap, and disposal through the fiber is asserted to restore the seam.                                                                                                                                                                                                                | Load the profile, trigger `patchReload`, confirm one wrap.                                              |
-| C6  | **That session titling still works after a heal**  | The consumer is live in the `web` profile, but proving it needs a session that produces a title. We prove the mechanism: the marker survives, checked with the harness's own predicate.                                                                                                                                                                                                                                                                | A live session asserting a title appears on a healed request.                                           |
-| C7  | **Provider tolerance for `content: []`**           | The disabled empty-message rule depends on it, and it was explicitly deferred (D-14). Unknown per provider.                                                                                                                                                                                                                                                                                                                                            | A documented per-provider probe matrix.                                                                 |
-| C8  | **A provider that accepts the poisoned block**     | The tolerant route (`opencode/space-bunny-free`) is an observation from one incident, not a contract.                                                                                                                                                                                                                                                                                                                                                  | Live probing.                                                                                           |
-| C9  | **The dlx store scan's real layout**               | The layout is not a contract and has already appeared in three shapes; the scan is a development fallback. Its failure is loud, not silent.                                                                                                                                                                                                                                                                                                            | Not worth testing; keep the loud guard.                                                                 |
+| #   | Cannot test                                                       | Why not                                                                                                                                                                                                                                                                                                                                                                                                                                                              | What would close it                                                                                     |
+| --- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| C1  | **That a real provider stops returning 400**                      | Needs a live credentialed endpoint. The incident's 400s came from `antigravity` and `opencode`; reproducing them means sending a malformed request to a paid provider.                                                                                                                                                                                                                                                                                               | One live request per provider against the poisoned fixture. **Recommended as a manual pre-ship check.** |
+| C2  | **The exact wire bytes per provider**                             | Would need each adapter plus network capture. `cross-model.test.ts` models the mapping, but that is our reimplementation, not the adapter's.                                                                                                                                                                                                                                                                                                                         | Adapter-level golden tests in `dsh-llm-pi-ai`, upstream.                                                |
+| C3  | **That the assembler stops fabricating the block**                | **Closed by D-22.** The plugin now patches `BlockAssembler.prototype.assembled` and drops a tool call whose name was never streamed. `test/assembler.test.ts` covers the pure decision and the install; `test/integration.test.ts` exercises the **real** `BlockAssembler` (no name delta → no block; named call survives; `dispose` restores the fabricating behaviour). What remains unproven is the upstream fix itself, which is still the right long-term home. | The upstream patch in `BlockAssembler.assemble()`.                                                      |
+| C4  | **A real DSH session end to end**                                 | **Closed by §3l, with one honest caveat.** A real provider now rejects the poisoned history (400) and accepts the healed one (200), with the empty tool name isolated as the fatal defect. Still not exercised: the real agent loop and session store driving the request, as opposed to the plugin's own output being sent. The cordis-Context test, the real-prototype integration test, and the loader's patch composition cover the mounting path.               | None required.                                                                                          |
+| C5  | **HMR / double-`apply` under the real loader**                    | The loader's _reload_ path is not reproducible in a unit test. **Partly closed:** two loads of the same plugin through a real context are asserted to produce one wrap, and disposal through the fiber is asserted to restore the seam.                                                                                                                                                                                                                              | Load the profile, trigger `patchReload`, confirm one wrap.                                              |
+| C6  | **That session titling still works after a heal**                 | The consumer is live in the `web` profile, but proving it needs a session that produces a title. We prove the mechanism: the marker survives, checked with the harness's own predicate.                                                                                                                                                                                                                                                                              | A live session asserting a title appears on a healed request.                                           |
+| C7  | **Provider tolerance for `content: []`**                          | The disabled empty-message rule depends on it, and it was explicitly deferred (D-14). `orphan-tool-call` can leave an assistant turn with `content: []`; all three shipped adapter paths skip such a turn before serialisation (DECISIONS I.5), so what remains unproven is a provider that would see one.                                                                                                                                                           | A documented per-provider probe matrix.                                                                 |
+| C8  | **A provider that accepts the poisoned block**                    | The tolerant route (`opencode/space-bunny-free`) is an observation from one incident, not a contract.                                                                                                                                                                                                                                                                                                                                                                | Live probing.                                                                                           |
+| C9  | **The dlx store scan's real layout**                              | The layout is not a contract and has already appeared in three shapes; the scan is a development fallback. Its failure is loud, not silent.                                                                                                                                                                                                                                                                                                                          | Not worth testing; keep the loud guard.                                                                 |
+| C10 | **That a provider stops rejecting an interleaved tool-call turn** | The reported 400 is diagnosed offline (§3v): persisted error text, reconstructed wire body and a real-session audit. No live 400→200 was run for this shape; the rule is proved by unit, engine, replay, reactive and audit tests instead.                                                                                                                                                                                                                           | The same live check as C1, on the reconstructed interleaved fixture.                                    |
 
 ## 6. Commands
 
@@ -944,15 +1026,50 @@ It costs 0.5 s, against 1.6 s for the suite. A check that is not in the gate is 
 check that is already broken — you just do not know it yet.
 
 `pnpm run ci:full` adds the mutation gate, which is slow (one suite run per mutant,
-46 of them) and belongs on a pre-merge run rather than on every save.
+54 of them) and belongs on a pre-merge run rather than on every save.
 
 Two checks remain outside every gate because they need things a contributor may not
 have, and both skip with an explanation rather than failing:
 
-| script                        | needs                                  |
-| ----------------------------- | -------------------------------------- |
-| `scripts/audit-session.mjs`   | a real session log                     |
-| `scripts/live-acceptance.mjs` | a real session log and a live provider |
+| script                       | needs                                  |
+| ---------------------------- | -------------------------------------- |
+| `scripts/audit-session.ts`   | a real session log                     |
+| `scripts/live-acceptance.ts` | a real session log and a live provider |
+
+## 3t. The projection hook: repair before the request exists
+
+The seam repairs a request that already exists. The projection hook repairs the
+history the request is **derived from**, which is a strictly earlier point.
+
+`dsh-agent-loop` builds every request from `session.deriveMessages()`, and
+`dsh-session`'s `deriveEventMessage` returns the projected message when one
+exists:
+
+```js
+const projected = projectedMessages?.get(event.seq);
+if (projected !== void 0) return projected; // the projection wins
+```
+
+So repairing `surfaceManager._state.projectedMessages` on `agent/pre-step` — which
+runs before the step's request is derived — makes the request valid by
+construction. The hook is per-session, so it cannot touch an auxiliary call.
+
+**Verification.** `test/reactive.test.ts` drives the real `apply` against a fake
+cordis context and asserts, for the `agent/pre-step` listener:
+
+| case                            | assertion                                                          |
+| ------------------------------- | ------------------------------------------------------------------ |
+| `mode: heal`, defective history | the malformed message is projected and the empty-name call is gone |
+| `mode: fail-safe`               | nothing is projected — that mode is reactive by contract           |
+| `mode: check`                   | nothing is projected — that mode is audit-only                     |
+| `mode: off`                     | nothing is projected                                               |
+| aborted signal                  | nothing is projected                                               |
+| clean history                   | nothing is projected                                               |
+| second pass                     | idempotent — no new projection                                     |
+
+The `/heal doctor` test asserts the new `assembler = OK` and
+`projection hook = OK` lines, so a wiring regression is visible from the command
+rather than only from a test.
 
 ## 7. Coverage as a gate
 

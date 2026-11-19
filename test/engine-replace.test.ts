@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'vite-plus/test';
 
 import { createHealer } from '../src/engine.ts';
+import { DEFAULT_RULES } from '../src/rules/index.ts';
 import type { MessageLike, RepairDecision, Rule } from '../src/types.ts';
 
 const assistant = (content: unknown[]): MessageLike => ({ role: 'assistant', content });
@@ -394,5 +395,252 @@ describe('engine: a message rule that replaces a whole message', () => {
     // *next* pass, which is the rule author's bug, not an engine hang.
     const report = createHealer([rewriteMessage]).heal(input);
     assert.equal(report.applied.length, 1, 'exactly one application per pass');
+  });
+});
+
+describe('engine: message rules see the list earlier message rules left', () => {
+  /** Rewrites an assistant message that carries a tool call. */
+  const replaceCall: Rule = {
+    id: 'replace-call',
+    kind: 'message',
+    enabledByDefault: true,
+    description: 'rewrites the calling message',
+    roles: ['assistant'],
+    detect: (message) => {
+      const view = message as { content?: readonly { type?: string }[] };
+      if (!view.content?.some((block) => block.type === 'tool-call')) return undefined;
+      return { ruleId: 'replace-call', reason: 'rewrite', messageIndex: -1 };
+    },
+    repair: (): RepairDecision => ({
+      action: 'replace',
+      value: { role: 'assistant', content: [{ type: 'text', text: 'rewritten' }] },
+    }),
+  };
+
+  it('hands a later message rule the replacement, not the original message', () => {
+    // The repair cascade has to land in one pass: a drop-only view would leave the
+    // stranded result for the next pass, which breaks idempotence and ships a
+    // history the provider still rejects.
+    let seen: MessageLike | undefined;
+    const inspect: Rule = {
+      id: 'inspect',
+      kind: 'message',
+      enabledByDefault: true,
+      description: 'records what it is shown',
+      roles: ['assistant'],
+      detect: (message) => {
+        seen = message as MessageLike;
+        return undefined;
+      },
+      repair: () => ({ action: 'keep' }),
+    };
+
+    const input: MessageLike[] = [
+      assistant([{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' }]),
+      { role: 'tool', toolCallId: 'c1', content: [] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ];
+    createHealer([replaceCall, inspect]).heal(input);
+
+    assert.ok(seen, 'the later rule must still run');
+    assert.deepEqual(seen.content, [{ type: 'text', text: 'rewritten' }]);
+  });
+
+  it('cascades an orphan call and its stranded result through the shipped rules', () => {
+    const input: MessageLike[] = [
+      assistant([
+        { type: 'text', text: 'running' },
+        { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+      ]),
+      { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'late' }] },
+    ];
+    const report = createHealer(DEFAULT_RULES).heal(input);
+
+    assert.deepEqual(
+      report.applied.map((fix) => `${fix.ruleId}:${fix.action}`),
+      ['orphan-tool-call:replace', 'orphan-tool-result:drop'],
+      'one pass must both remove the call and strand-and-remove its result',
+    );
+    assert.equal(report.messages.length, 2, 'the late result is gone');
+    assert.deepEqual(report.messages[0]!.content, [{ type: 'text', text: 'running' }]);
+    assert.equal(createHealer(DEFAULT_RULES).heal(report.messages).messages, report.messages);
+  });
+
+  it('counts messages skipped by role when computing the list position', () => {
+    // `surviving` holds every role; a rule scoped to `assistant` still has to
+    // index past the user message that precedes it. A position that forgot the
+    // skipped messages would look at the wrong window — here it would read the
+    // tail guard instead of the following user turn and repair nothing.
+    const input: MessageLike[] = [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      assistant([
+        { type: 'text', text: 'running' },
+        { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+      ]),
+      { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+    ];
+    const report = createHealer(DEFAULT_RULES).heal(input);
+
+    assert.deepEqual(
+      report.applied.map((fix) => `${fix.ruleId}@${fix.messageIndex}`),
+      ['orphan-tool-call@1'],
+    );
+    assert.deepEqual(report.messages[1]!.content, [{ type: 'text', text: 'running' }]);
+  });
+
+  it('does not crash when an earlier rule replaced a message with a non-message', () => {
+    // The engine types a replacement as `unknown`; the final projection still
+    // carries whatever the caller asked for, but a later rule must not read
+    // `.role` off a value that is not a message.
+    const replaceWithUndefined: Rule = {
+      id: 'replace-undefined',
+      kind: 'message',
+      enabledByDefault: true,
+      description: 'replaces a message with undefined',
+      roles: ['assistant'],
+      detect: () => ({ ruleId: 'replace-undefined', reason: 'drop via replace', messageIndex: -1 }),
+      repair: (): RepairDecision => ({ action: 'replace', value: undefined }),
+    };
+    let visited = 0;
+    const inspect: Rule = {
+      id: 'inspect',
+      kind: 'message',
+      enabledByDefault: true,
+      description: 'visits every message',
+      roles: ['assistant'],
+      detect: () => {
+        visited += 1;
+        return undefined;
+      },
+      repair: () => ({ action: 'keep' }),
+    };
+    const input: MessageLike[] = [assistant([{ type: 'text', text: 'x' }])];
+
+    assert.doesNotThrow(() => createHealer([replaceWithUndefined, inspect]).heal(input));
+    assert.equal(visited, 1, 'the later rule still runs');
+  });
+
+  it('gives a later message rule its position in the surviving list', () => {
+    // `index` is the original coordinate (what a finding reports); `listIndex` is
+    // the position in the list `detect` is handed. Once an earlier rule dropped a
+    // message they differ, and a neighbour-reading rule must not use `index`.
+    let observed:
+      | { index: number; listIndex?: number; atListIndex: MessageLike | undefined }
+      | undefined;
+    const inspect: Rule = {
+      id: 'inspect-position',
+      kind: 'message',
+      enabledByDefault: true,
+      description: 'records its positions',
+      roles: ['assistant'],
+      detect: (_message, ctx) => {
+        const view = ctx as {
+          index: number;
+          listIndex?: number;
+          messages: readonly MessageLike[];
+        };
+        observed = {
+          index: view.index,
+          listIndex: view.listIndex,
+          atListIndex: view.messages[view.listIndex ?? view.index],
+        };
+        return undefined;
+      },
+      repair: () => ({ action: 'keep' }),
+    };
+    const dropTool: Rule = {
+      id: 'drop-tool',
+      kind: 'message',
+      enabledByDefault: true,
+      description: 'drops tool messages',
+      roles: ['tool'],
+      detect: () => ({ ruleId: 'drop-tool', reason: 'stale', messageIndex: -1 }),
+      repair: () => ({ action: 'drop' }),
+    };
+
+    const calling = assistant([{ type: 'text', text: 'keep' }]);
+    const input: MessageLike[] = [
+      { role: 'tool', toolCallId: 'ghost', content: [] },
+      calling,
+      { role: 'user', content: [] },
+    ];
+    createHealer([dropTool, inspect]).heal(input);
+
+    assert.ok(observed);
+    assert.equal(observed.index, 1, 'the original coordinate');
+    assert.equal(observed.listIndex, 0, 'the position in the surviving list');
+    assert.equal(observed.atListIndex, calling, 'listIndex indexes the list handed to detect');
+  });
+});
+
+describe('engine: the reported interleaved-tool_use incident', () => {
+  /**
+   * The wire body recovered from the session that produced the reported 400 had
+   * this assistant turn (both results present in the next message):
+   *   [reasoning, tool-call(c0ab), text, tool-call(a2ec)]
+   * The provider refused it because a call's neighbours in the turn must be calls,
+   * not text. The shipped rules must normalise the order and leave the pairing
+   * alone.
+   */
+  const incident: MessageLike[] = [
+    {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'let me redo that' },
+        { type: 'tool-call', id: 'call_c0ab73a25a4a4ac696633759', name: 'bash', arguments: '{}' },
+        { type: 'text', text: '\n</think>\n\n' },
+        { type: 'tool-call', id: 'call_a2ec05782c8549308755f35f', name: 'bash', arguments: '{}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_c0ab73a25a4a4ac696633759', content: [] },
+    { role: 'tool', toolCallId: 'call_a2ec05782c8549308755f35f', content: [] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+
+  it('reorders the turn and keeps both calls paired', () => {
+    const report = createHealer(DEFAULT_RULES).heal(incident);
+
+    assert.deepEqual(
+      report.applied.map((fix) => `${fix.ruleId}:${fix.action}`),
+      ['tool-call-order:replace'],
+      'the order repair is the only change; both calls are answered',
+    );
+    const healed = report.messages[0]!;
+    assert.deepEqual(
+      healed.content.map((block) => (block as { type: string }).type),
+      ['reasoning', 'text', 'tool-call', 'tool-call'],
+    );
+    const callIds = healed.content
+      .filter((block) => (block as { type: string }).type === 'tool-call')
+      .map((block) => (block as { id: string }).id);
+    assert.deepEqual(callIds, ['call_c0ab73a25a4a4ac696633759', 'call_a2ec05782c8549308755f35f']);
+    assert.equal(report.messages.length, incident.length, 'no message is dropped');
+  });
+
+  it('is idempotent over the healed history', () => {
+    const once = createHealer(DEFAULT_RULES).heal(incident);
+    const twice = createHealer(DEFAULT_RULES).heal(once.messages);
+    assert.deepEqual(twice.applied, []);
+    assert.equal(twice.messages, once.messages);
+  });
+
+  it('leaves a standard text-then-calls turn untouched', () => {
+    const clean: MessageLike[] = [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'running' },
+          { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          { type: 'tool-call', id: 'c2', name: 'bash', arguments: '{}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', content: [] },
+      { role: 'tool', toolCallId: 'c2', content: [] },
+      { role: 'user', content: [] },
+    ];
+    const report = createHealer(DEFAULT_RULES).heal(clean);
+    assert.equal(report.messages, clean, 'a clean history keeps its reference');
+    assert.deepEqual(report.applied, []);
   });
 });

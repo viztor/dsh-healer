@@ -40,7 +40,9 @@ const { messages, skipped } = deriveMessages(raw);
 const roles = countRoles(messages);
 
 console.log(`session        : ${sessionPath.replace(/^.*\/sessions\//, '…/sessions/')}`);
-console.log(`derived        : ${messages.length} provider-visible messages`);
+console.log(
+  `derived        : ${messages.length} messages (naive fold: surface replacements not applied)`,
+);
 console.log(`roles          : ${JSON.stringify(roles)}`);
 if (skipped.length > 0) console.log(`skipped events : ${skipped.length}`);
 
@@ -74,7 +76,11 @@ console.log(
   `clean identity : ${healed.messages === messages ? 'true (no alloc)' : 'false (copy on write)'}`,
 );
 
-const repairable = after.emptyNames === 0 && after.strandedResults === 0;
+const repairable =
+  after.emptyNames === 0 &&
+  after.unansweredCalls === 0 &&
+  after.interleavedMessages === 0 &&
+  after.strandedResults === 0;
 const outsideModel = after.malformedCalls > 0;
 const ok = repairable && unmutated && idempotent;
 

@@ -715,6 +715,87 @@ resolves both: the history stays, the trap is flagged at the point of use.
 makes it impossible to see which claims were wrong. **Rejected:** leaving it
 unmarked — invites the two shipping defects above into the implementation.
 
+### A.9 Seam scope
+
+**D-21 · The seam heals the agent loop's request only; auxiliary calls are
+forwarded untouched.**
+**Decision:** `wrapStreamWithRegistration` forwards any request whose `purpose`
+is a non-empty string without consulting the healer, in every mode. The agent
+loop's request carries no `purpose` — it is identified by the identity-keyed
+marker — so it is unaffected.
+**Why:** `streamWithRegistration` is the one method every `llm.stream()` caller
+goes through, so the patch also sees the auto-review reviewer's request
+(`experimental-auto-review/lib/index.js:415`, `purpose: 'auto-review'`), the
+session-title request, and the compaction request. Those callers build their own
+message lists and parse their own output. The reviewer's request is all
+`role: "user"` and its output must be exactly one JSON decision object; the
+healer's rules are role-scoped, so today they return it unchanged — but the seam
+still _ran_ on it, and any future rule that widened its role scope would silently
+corrupt the reviewer's protocol. The blast radius is now "the agent loop's
+request", which is what the plugin was always meant to repair.
+**Rejected:** relying on the rules' role scoping to keep auxiliary calls safe —
+that is a property of the current rule set, not of the seam, and it is exactly
+the kind of invariant a later rule change breaks without noticing.
+**Rejected:** gating on `isAgentLoopRequest(options)` instead of `purpose` — the
+marker is identity-keyed and a host may legitimately wrap the `llm` service, so a
+missing marker would silently disable healing for the agent loop too. `purpose`
+is the harness's own positive signal for "not the agent loop".
+
+**D-22 · Heal in three layers: prevent at the assembler, repair at the
+projection, drop at the seam.**
+**Decision:** the plugin installs three independent layers, ordered by how early
+they act:
+
+1. **Cause — `BlockAssembler.prototype.assembled`.** Drop a tool-call block whose
+   `name` was never streamed, instead of emitting `name: ""`.
+2. **Symptom — `agent/pre-step` → `repairSessionSurface`.** Repair the session's
+   message projection before each step's request is derived.
+3. **Drop fallback — `LlmRuntime.prototype.streamWithRegistration`.** Rewrite the
+   outbound request only when a repair needs a whole-message drop.
+
+**Why:** the seam patch was the plugin's only healing path, and it is host-wide:
+`streamWithRegistration` is the one method every `llm.stream()` caller goes
+through, so it also sees the auto-review reviewer's request, the session-title
+request, and the compaction request (D-21). Two facts make a cleaner layering
+possible.
+
+First, the defect is _fabricated_, not merely observed. `BlockAssembler.assemble`
+substitutes `name: ""` when no name delta arrived, and the fabricated block is
+persisted, so the rejection repeats on every later request. Dropping the block at
+assembly means the malformed call never exists — and the cascade that follows it
+(a stranded tool result needing a whole-message drop) never starts.
+
+Second, the request is **derived from the session**, not assembled independently:
+`dsh-agent-loop` builds it from `session.deriveMessages()`, and
+`dsh-session`'s `deriveEventMessage` returns the projected message when one
+exists. Repairing the projection therefore makes the request valid by
+construction, and the projection hook is per-session — it cannot touch an
+auxiliary call.
+
+The seam survives for exactly one reason: the projection map is
+`ReadonlyMap<SessionSeq, Message>`, so it can replace a message's content but
+cannot remove one. A stranded tool result is the one repair that needs removal.
+With the assembler patch in place that repair is rare, which is why the seam is
+now the fallback rather than the primary path.
+
+**Rejected:** deleting the seam patch entirely. The projection cannot express a
+whole-message drop, so a pre-existing poisoned session (an empty-name call plus
+its stranded result) would be only half-repaired and the retry would be rejected
+identically. The seam is the only type-safe way to remove a message without
+rewriting the durable log.
+**Rejected:** writing `null` into `projectedMessages` to express a drop. It works
+at runtime — `deriveEventMessage` returns `null` and `deriveMessages` skips it —
+but the map is typed `ReadonlyMap<SessionSeq, Message>`, so it is a contract
+violation that a later harness change could turn into a crash.
+**Rejected:** appending a `surfaceOp: "replace"` event for drops. It is durable
+and replayable, but it rewrites the visible transcript, which this plugin
+deliberately does not do.
+**Rejected:** patching `BlockAssembler.prototype.assemble` instead of
+`assembled`. `assemble` returns one block and has no way to express "no block";
+the keep/drop decision lives in `assembled`, which already filters for max-token
+truncation and prunes the replay envelope in step. Extending that one decision
+keeps emitted blocks and replay metadata aligned.
+
 ---
 
 ## B. Corrections required in SPEC.md
@@ -756,6 +837,18 @@ message lists, so healing them is harmless _and_ arguably desirable, but it mean
 the plugin's blast radius is "every model call in the host", not "the agent
 loop". This is an argument for narrow rules and for `mode: 'check'` being the
 safe first deployment (D-9, D-15).
+
+**Amended 2026-11-13 — the seam is now scoped to the agent loop.** The paragraph
+above was wrong about "harmless". The auto-review reviewer builds a request whose
+messages are all `role: "user"` and whose output must be one JSON decision
+object; the healer's rules are role-scoped, so they did not rewrite it, but the
+seam still _ran_ on it, and any future rule that widened its role scope would
+have silently corrupted the reviewer's protocol. The wrapper now forwards any
+request carrying a non-empty `purpose` untouched, in every mode
+(`isAuxiliaryRequest` in `src/patch.ts`). The agent loop's request carries no
+`purpose` — it is identified by the identity-keyed marker — so the agent loop is
+unaffected. The blast radius is now "the agent loop's request", which is what the
+plugin was always meant to repair.
 
 ---
 
@@ -1000,3 +1093,486 @@ keyed by session, invalidated when a message is replaced rather than appended, a
 made safe under concurrent requests. The engine's statelessness is a tested
 property (TESTPLAN §2.4); trading it for 84 KB of short-lived garbage is not worth
 it.
+
+---
+
+## H. Session-surface projection: what it can and cannot express
+
+Added after a review of `@deepseek-ai/dsh-session@0.2.1-alpha.5`. The reactive
+path writes `surfaceManager._state.projectedMessages`, and reading the fold shows
+two constraints the first implementation did not honour.
+
+**H-1 · The projection replaces a message; it cannot remove one.**
+
+**Decision:** the reactive path projects **content** repairs only. It counts
+whole-message drops as `unprojectable` and reports them, and the hook retries
+only when `projected > 0`.
+
+**Why:** `projectedMessages` is a `Map<SessionSeq, Message>`. The fold consults
+it as a replacement — `deriveEventMessage` returns the mapped message when the
+seq is present (`dsh-session/lib/types/surface.js:75-77`) — and a `tool/result`
+otherwise always derives a message (`:98`). The **projection** has no "absent"
+state: a missing entry means "use the durable event". (An event can itself derive
+nothing — an empty `system`/`developer`/`assistant` message does — but that is a
+property of the event, not something a projection entry can request.)
+Removing a node from `state.nodes` needs a surface **replacement**
+(`applySurfacePlan`, `:442` commits the projected map; replacements splice
+`state.nodes`), which rewrites the durable log. That is §10 of `SPEC.md`, and it
+stays out of scope.
+
+**Consequence:** the empty-name incident's primary repair (dropping the fabricated
+call block) projects, and the reported interleaved-turn 400 is a content
+replacement too, so it projects and retries (§I). The cascade repair (dropping the
+`role:"tool"` result whose call was dropped) does not project. Previously the hook
+retried on **any** repair count, which for a message-only pass re-sent a
+byte-identical request. It now declines that retry and says why.
+
+**Rejected: fabricating an empty replacement message** to neutralise a dropped
+tool result. Every provider treats an empty user/assistant turn differently, and
+some reject it; inventing content is a worse failure than a stranded result that
+the protocol may accept.
+
+**Rejected: a one-shot seam repair for the retry request only.** It would make the
+retry clean while leaving every later request poisoned — the exact failure the
+reactive path was designed to avoid (§4.2 above).
+
+**H-2 · Neither list may be zipped by index: the surface has its own alignment.**
+
+**Decision:** `repairSessionSurface` maps messages to surface sequences through
+the harness's `surfaceManager.deriveEventMessage` (the same function
+`deriveMessages()` folds with), aligns the healed list through `heal.applied`
+drops, checks that the drop count equals the healed list's shrinkage, and writes
+**nothing** when no exact mapping exists.
+
+**Why:** two independent gaps break positional pairing.
+
+1. A whole-message drop shortens `healed.messages` while `surface.nodes` keeps a
+   node per original message. The first implementation zipped
+   `nodes[i] ↔ healed.messages[i]`: for `[user, assistant(bad call), tool(result),
+   assistant, user]` it projected the later assistant message onto the tool
+   result's seq and the following user message onto the assistant's seq —
+   duplicated content under the wrong sequences.
+2. Independently, `messages[i]` is not `nodes[i]` even before healing:
+   `Session.deriveMessages` (`dsh-session/lib/index.js:1672-1687`) walks
+   `surface.nodes`, calls `deriveEventMessage` on each, and **pushes only the
+   non-null results**. A max-tokens step appends an empty `assistant/message`
+   event, which derives to `null` (`lib/types/surface.js:88-96`); the node stays
+   in the surface. With `nodes = [empty, bad, result]` and
+   `messages = [bad, result]`, index pairing wrote the repair onto the _empty_
+   node — making an invisible turn visible as a duplicate assistant message —
+   while the defect stayed in place, and the hook then retried.
+
+So the sequence for each message comes from the harness's projection, the healed
+list is aligned through `applied`, and any disagreement (drop count vs. shrinkage,
+projection count vs. message count) is a refusal, not a guess.
+`test/command.test.ts` pins both shapes, the unprojectable count, the unaligned
+refusal, and that nothing is ever written to the empty node's sequence.
+
+**Rejected: dropping the projection entirely when any message rule fires.** The
+content repair is still worth projecting, and refusing it would leave the session
+rejected over a defect the plugin can fix.
+
+---
+
+## I. Interleaved tool calls: the reported 400 and its repair
+
+Added after the reported failure was traced to its durable log and reconstructed
+wire body, correcting an earlier reading of the same error text (§I.5 records the
+sibling class that reading actually described). The plugin's subject up to this
+point was one defect — an empty tool name. This section records the second
+provider-fatal shape, the rule that repairs it, and the engine changes it forced.
+
+### I.1 The failure, traced
+
+The reported provider error was:
+
+```text
+messages.615.2: `tool_use` ids were found without `tool_result` blocks
+immediately after: call_c0ab… Each `tool_use` block must have a corresponding
+`tool_result` block in the next message.
+```
+
+Read literally, it says a result is missing. It is not. The failing session — cwd
+`axisnomad`, session id `946848c8-eac5-488b-8f26-34ec9239a70b` — persisted the
+failure itself: three `assistant/attempt` events (seq 9036, 9051, 9063 — turns 87,
+88, 89) carry the same 400 text, each with its own request id; the reported one is
+`2bcd91b1-6b63-4497-bcdb-9e504b09246a` at seq 9051, and the matching `turn/end`
+(seq 9053) carries it too. The provider was the native DeepSeek Messages adapter
+(`deepseek-account`, base `https://api.deepseek.com/anthropic`). The pi-ai routes
+synthesise a "No result provided" tool result for an orphaned call
+(`@earendil-works/pi-ai/dist/api/transform-messages.js:155`); this route's own
+serialiser rejects an unmatched `tool_result` outright
+(`dsh-llm-deepseek/lib/index.js:1701-1702`), and it accepted the reconstructed
+body — so every result really did have a matching call.
+
+Reconstructing the failing request from the log prefix (cutoff = that attempt) by
+applying the runtime's `projectToolUpdates` developer-message projection and then
+the adapter's own `serialize()`, and healing with the shipped rules before
+serialising again:
+
+- The faithful body has **968** wire messages, and the identified assistant turn
+  sits at **0-based wire index 615 — exactly the server's `messages.615`** — with
+  `call_c0ab73a25a4a4ac696633759` at content block `.2` in the server's 1-based
+  numbering (0-based block 1). Its content types are
+  `["thinking", "tool_use", "text", "tool_use"]`; the second call is
+  `call_a2ec05782c8549308755f35f`.
+- The next wire message is a user turn with **two** `tool_result` blocks, pairing
+  exactly those two ids. Nothing is unanswered.
+- Healing applies exactly **one** fix: `tool-call-order:replace` at derived message
+  687, block index 2 — "tool calls are not a contiguous final run: content block 2
+  follows a call …". No message is dropped and the healed wire body has the same
+  count (968). The healed turn's types are
+  `["thinking", "text", "tool_use", "tool_use"]`; both tool ids and both results
+  are untouched.
+
+The ordinal match is exact once the reconstruction uses the runtime's own
+developer-message projection; the call id plus the block index remain the stable
+identifiers, since the ordinal only lines up under that projection.
+
+A sweep of every `session.v4.jsonl.zstd` log on the machine (695 at scan time,
+using the installed harness's own `foldSurface`/`deriveEventMessage`) found **24**
+assistant messages with non-call content after a call, spread over **6** sessions,
+and **0** closed-history unanswered calls. The reported session's turn is the only
+one ever routed through the native DeepSeek route.
+
+`node scripts/audit-session.ts` on that session reproduces the repair offline:
+derived 2 460 messages (naive fold: surface replacements not applied),
+`interleavedMessages: 1` before and `0` after, `applied: 1`, input unmutated,
+idempotent, `PASS`.
+
+**Status:** the diagnosis is measured, not speculative — the error text is
+persisted and the wire body is reconstructed with the runtime's developer-message
+projection and the adapter's own serialiser. One
+step is inferred: the validator's block-order walk (that it expects each `tool_use`
+to lead directly to its result) follows from the error text and from the canonical
+`[thinking?, text?, tool_use…]` shape the replay paths produce; it is not read from
+provider source. The acceptance remains offline: no live provider 400→200 was run
+for this class (the route/credentials were not exercised). TESTPLAN §5 C10 records
+the gap.
+
+### I.2 Why the repair is a reorder, not a deletion or an insertion
+
+**Decision:** `tool-call-order` replaces the assistant message with its content
+reordered to `[...nonCalls, ...calls]`, stable within both groups. Every block
+survives.
+
+**Why:** the turn is not malformed data. Every block is real model output, and the
+calls are correctly paired in the next message; the validator walks the turn's
+blocks in order and expects each `tool_use` to lead directly to its result, so text
+between calls is read as a missing result. Dropping the interleaved text would
+silently delete assistant output; inserting a result is impossible twice over —
+there is nothing missing to insert, and `RepairDecision` is keep/drop/replace with
+no request-level path that could add a message (§H-1). Moving the calls into one
+contiguous final run is the smallest change that makes the turn acceptable to that
+walk; the unit matrix pins the invariant (`test/rules/tool-call-order.test.ts:159-233`).
+
+**Rejected: drop the interleaved block.** It "fixes" the validator at the cost of
+losing content the model saw itself write, and it is a bigger change than the
+defect requires.
+
+**Rejected: rewrite the durable turn.** Out of scope by design (§H-1, §10 of
+`SPEC.md`), and unnecessary: a content replacement expresses the reorder, and the
+reactive projection of §H-1 can write it.
+
+### I.3 Why there is no tail guard
+
+**Decision:** `tool-call-order` judges every assistant message it is shown; unlike
+`orphan-tool-call`, it has no boundary exemption.
+
+**Why:** interleaved content is a property of a **settled** message. The assembler
+persists an assistant message only once the stream finished, so an in-flight
+attempt is not part of derived history; there is no live shape in which a correct
+message momentarily looks interleaved. The tail guard exists for the orphan class
+because a pending call legitimately ends a live transcript — a partially written
+turn cannot be shown to the rules at all (`src/rules/tool-call-order.ts:36-42`).
+
+**Measured vs inferred:** "an in-flight attempt is not in derived history" is
+inferred from the assembler's commit point and exercised through the replay path
+(`test/replay.test.ts:265-311`); no live mid-stream dump was captured.
+
+### I.4 The cost: replay metadata degrades for that one message
+
+**Decision:** accept the reorder's cost — native replay signatures for the
+reordered message — instead of preserving metadata that no longer index-aligns.
+
+**Why:** `source.replayState.blocks` is index-aligned native-signature metadata, and
+a reorder invalidates that alignment. Both shipped adapters degrade exactly that
+message to provider-neutral history rather than failing the request:
+`dsh-llm-deepseek`'s `validateReplay` rejects a block-type mismatch at the same
+index, and `readReplay` catches `INVALID_REPLAY_STATE` as a degrade
+(`dsh-llm-deepseek/lib/index.js:1504-1534`); `dsh-llm-pi-ai`'s `toPiAssistant`
+falls back to `foreignAssistant` when the replay envelope fails validation
+(`dsh-llm-pi-ai/lib/index.js:242-253`). So the price is that one message's native
+signatures, not a rejected request — and the incident's message was cross-provider
+(`qoder-cn` → the DeepSeek route) and already degraded.
+
+**Rejected: repair at the adapter level.** The provider's requirement is about the
+wire shape; an adapter-side reorder would be a second patched seam, and it would
+lose the same signatures anyway.
+
+**Measured vs inferred:** the adapter fallbacks are code facts read from the
+installed 0.2.1-alpha.5 packages, not provider probes.
+
+### I.5 The sibling class: a genuinely unanswered call
+
+**Decision:** keep `orphan-tool-call` enabled by default, with its tail guard, while
+documenting that the reported incident is **not** its shape.
+
+**Why:** the same provider wording is emitted when a result really is absent, and
+that state is unrecoverable for a repair — nothing can insert the missing result.
+The rule drops the call and keeps the rest of the turn; it is a cheap neighbour
+scan and a block-level repair, so it projects and retries like the others. The
+v4-log sweep found **zero** closed-history instances: the harness's own recovery
+currently prevents the shape in normal flow. Unobserved is not impossible — the
+class is one adapter regression away — and a disabled rule would make the next such
+400 a manual recovery.
+
+**Corrected belief:** this section previously presented the orphan class as the
+reported failure. That was a plausible reading of the error text, and it was wrong:
+the reconstructed body paired both ids. The rule keeps its tests and its place in
+the set; the claim about the incident was corrected, not the repair. The sibling is
+why the error wording is misleading in the first place.
+
+**Empty content.** A turn left with no blocks becomes `content: []`. That is safe
+before the wire on every adapter path the harness ships, read from the installed
+0.2.1-alpha.5 packages: pi-ai's Anthropic conversion skips an assistant whose block
+list is empty (`@earendil-works/pi-ai/dist/api/anthropic-messages.js:1177-1178`),
+its OpenAI-compatible conversion skips an assistant with no content and no
+`tool_calls` (`dist/api/openai-completions.js:1061-1069`), and `dsh-llm-deepseek`
+skips an empty user/assistant turn
+(`@deepseek-ai/dsh-llm-deepseek/lib/index.js:1684`). These are code facts, not a
+provider probe; they say no provider ever sees the empty turn on these paths. That
+is why the disabled `empty-assistant-message` rule is not required for this repair.
+
+### I.6 The engine changes
+
+**Decision:** three engine properties, each forced by the shipped rule set.
+
+1. **Later message rules see earlier message replacements** (materialised list).
+   The message rules form a cascade — `tool-call-order` normalises the turn, then
+   `orphan-tool-call` removes an unanswered call, then `orphan-tool-result` removes
+   the result that lost its call — and it must land in one pass. Seeing only drops
+   would leave the stranded result in the healed list: a provider-invalid history on
+   the first pass, and `heal(heal(x)) ≠ heal(x)` on the second. The list copy is paid
+   only when a replacement happened (`src/engine.ts:391-413`), and a non-message
+   replacement is ignored for later rules rather than crashing them (`:404-413`).
+2. **`listIndex`** — the position in the surviving list, next to `index`, the
+   original coordinate a finding reports and the surface alignment needs. Once an
+   earlier rule dropped a message the two differ, and both orphan rules read their
+   neighbours (`src/types.ts:74-89`, `src/engine.ts:419-443`,
+   `src/rules/orphan-tool-call.ts:104-111,133`).
+3. **The surviving-id set is lazy** (`src/engine.ts:362-384`). Only
+   `orphan-tool-result` reads it. Building it eagerly for every message rule turned
+   a derived index into one allocation per rule, and once a third message rule
+   became enabled that pushed a clean pass over a tool-call history past the
+   zero-copy gate (`test/scale.test.ts:284-303`). The context field is now a getter:
+   one set per rule pass on first read, none when no rule asks.
+
+**Rejected: make `heal()` run twice internally.** It hides the cascade defect, and
+`check()` would still not describe the cascade.
+
+**Rejected: keep the id index eager and relax the gate.** The gate is the property
+("the only per-message allocation left is the surviving-id index"); relaxing it
+would trade a measured invariant for a few lines of engine convenience.
+
+**Evidence:** the one-pass cascade and replacement visibility
+(`test/engine-replace.test.ts:401-575`), the reported incident through the shipped
+rules (`:577-646`), the reactive projection and retry
+(`test/reactive.test.ts:306-334`), the replay fixture
+(`test/replay.test.ts:265-311`), the independent audit
+(`test/session-invariants.test.ts:202-235`, `test/command.test.ts:690-786`), the
+zero-copy gate (`test/scale.test.ts:284-303`), and the four new mutants
+(`scripts/mutate.ts:119-127,336-356`) — the eager rebuild is caught by the scale
+gate, the three `tool-call-order` mutants by the rule's unit matrix.
+
+## J. Naming: the plugin is `dsh-healer`, and the product is called _Heal_
+
+The rename from `dsh-heal` to `dsh-healer` was half a rename. The package, the
+Cordis `name` export, the patch row and the GitHub repository all moved; what did
+not move was the publishing surface around them — no detail document, no feature
+preview, a settings card with two switches nothing read, and a 450-line README
+standing in for all of it. So the question "is `heal` better than `healer`?" was
+asked at the wrong layer. The package name is settled by the registry; the
+display name is settled by the command; the drift was in between.
+
+### J.1 What the registry says — queried 2026-11-06
+
+`npm view` was not usable from this machine (EPERM on the npm cache), so the
+answers come from `https://registry.npmjs.org/<name>` directly. `TAKEN` means the
+registry returns a manifest, not that the name is similar.
+
+| Name                                                                                                                  | State                       | Who holds it                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `dsh-healer`                                                                                                          | **TAKEN — by this project** | `viztor`, `0.1.0`, published 2026-10-16                                                                          |
+| `dsh-heal`                                                                                                            | **TAKEN — by someone else** | `dushaobindoudou`, `0.0.1`, _"Heal - the four-letter fix - name reserved; first release in development"_         |
+| `heal`                                                                                                                | TAKEN                       | `1.0.6`, _"generate node.js project automatically"_                                                              |
+| `healer`                                                                                                              | TAKEN                       | `0.0.0`, a reserved placeholder                                                                                  |
+| `autoheal`                                                                                                            | TAKEN                       | `0.0.22`, _"GPT Test driven development. Automatically fix tests and guide GPT…"_ — a different auto-fix product |
+| `sessionkit`                                                                                                          | TAKEN                       | `1.0.0`, _"Session memory management SDK for any AI tool"_ — a neighbouring concept                              |
+| `sessionfix`, `dsh-autoheal`, `dsh-sessionfix`, `dsh-sessionkit`, `session-heal`, `session-healer`, `dsh-session-fix` | free                        | —                                                                                                                |
+
+The decisive row is the second one. Another DSH plugin author already publishes a
+package called `dsh-heal`. Moving this project back to `dsh-heal` is therefore not
+a rename but a name collision inside the same host ecosystem, and it is not
+available at all. Every bare word (`heal`, `healer`, `autoheal`, `sessionkit`) is
+taken by an unrelated package, which means the only naming freedom left is the
+`dsh-` prefix — the part that is already correct.
+
+### J.2 The candidates, and why three of them are wrong
+
+| Candidate           | Verdict    | Reason                                                                                                                                                                                                                                                                                                          |
+| ------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dsh-healer` (keep) | **chosen** | Published and owned; the `dsh-` prefix is the only namespace left; "healer" is the agent noun for the thing that heals a request.                                                                                                                                                                               |
+| `dsh-heal`          | reject     | Held by another DSH plugin author. Also reads as a verb where the plugin list expects a capability.                                                                                                                                                                                                             |
+| `dsh-autoheal`      | reject     | Free, but redundant twice over: the plugin is automatic by construction (nothing in it is ever invoked by hand before a failure), and `autoheal` is an existing auto-fix product on npm. A name that needs "auto" in front of "auto" is a name that undersells the mechanism.                                   |
+| `dsh-sessionfix`    | reject     | Free, but **wrong**: this plugin never fixes a session. The durable log is explicitly out of scope — `repairSessionSurface` writes an in-memory projection and `src/index.ts` never rewrites history. A name promising session fixes invites the misunderstanding that the README spends its length correcting. |
+| `dsh-sessionkit`    | reject     | Free, but a category error: a kit is a toolbox of tools, and this is one seam in one request path. `-kit` also collides with `sessionkit` on npm.                                                                                                                                                               |
+
+### J.3 The display name is not the package name
+
+`Heal` stays as the title in `locale/en.json`, `locale/zh.json`, the settings card
+and `/heal`. This is not a compromise; it is the only spelling that matches what
+the user types. A plugin list card that says "Request repair" beside a command
+called `/heal` would create the drift it was meant to remove.
+
+That does depart from the built-in plugins, whose titles are all capability noun
+phrases — _Session search_, _Voice input_, _Git worktrees_, _Auto authorization
+review_. The departure is deliberate and is recorded here rather than fixed: the
+package name is immutable, so the choice is between an inconsistent card and an
+inconsistent command. The card loses.
+
+The name rules this leaves behind, enforced by `test/naming.test.ts`:
+
+| Layer                                                   | Spelling                                                                                                                   | Enforced by           |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| npm name, Cordis `name`, patch `id`/`name`, GitHub repo | `dsh-healer`                                                                                                               | `test/naming.test.ts` |
+| Display title, settings card, `/heal`                   | `Heal` / `heal`                                                                                                            | `test/naming.test.ts` |
+| Type and config prefix                                  | `Heal*` (`HealConfig`, `HealMode`, `HealReport`, `HealableSession`, `HealDiagnostics`)                                     | review                |
+| The engine noun (the thing that runs rules)             | `Healer`, `createHealer`                                                                                                   | review                |
+| Development environment knobs                           | `DSH_HEAL_*` (`DSH_HEAL_LLM_MODULE`, `DSH_HEAL_ASSEMBLER_MODULE`, `DSH_HEAL_ASSEMBLER_FIXED`, `DSH_HEAL_ALLOW_NO_HARNESS`) | `scripts/`, `test/`   |
+| The retired token `dsh-heal`                            | never appears                                                                                                              | `test/naming.test.ts` |
+
+The env prefix keeps `HEAL` rather than `HEALER` on purpose: these are read by
+`scripts/` and `test/` only, none is public API, and `DSH_HEAL_*` is shorter
+without being ambiguous.
+
+### J.4 What the audit actually found
+
+The identifier layer was already consistent — the drift was in the publishing
+surface, which is what a reader meets first:
+
+1. **No detail document.** `locale/*.json` had no `meta.detail`, so the plugin
+   page showed the one-line description and nothing else. Every built-in plugin
+   ships `docs/DETAIL.md` + `docs/DETAIL.zh.md`.
+2. **No feature preview.** No `docs/preview.svg` / `preview.zh.svg`, and the
+   detail-image convention (640×300, self-contained, outlined lettering) was not
+   met anywhere.
+3. **`docs` was missing from `package.json` `files`.** Even with the two above
+   fixed, the published tarball would not have carried them.
+4. **Two settings switches read by nothing.** `dropEmptyToolNames` and
+   `dropOrphanedResults` were declared in the schemastery `Config` and rendered
+   by `src/client.ts`, and `resolveConfig` never looked at either. Flipping them
+   changed no behaviour, and — because unknown top-level keys were also silently
+   accepted, contrary to the module's own doc comment — the operator got no
+   signal that the switch was inert.
+5. **The reactive repair ignored `config.rules`.** The outbound seam honoured the
+   resolved configuration; `repairSessionSurface` built its healer from
+   `DEFAULT_RULES` with no options. A rule disabled in `cordis.patch.yml` still
+   fired after a 400.
+6. **`check` mode recovered.** Documented as audit-only, and it was the one mode
+   that silently rewrote a live session's projection and asked the loop to retry.
+7. **`/heal` silently changed the operating mode** to `heal` after a repair,
+   which undid an explicit `/heal auto off` the moment someone audited a session.
+8. **`/heal auto on` hard-coded `fail-safe`**, downgrading a `mode: heal` boot.
+
+Items 4–8 are the "works consistently for auto fix sessions" half of the same
+problem: three paths (the seam, the reactive hook, `/heal`) each resolved the rule
+set themselves, and only one of them read the configuration. They now share a
+single `healerOptions(config)` resolved once in `apply` — see §J.5.
+
+### J.5 One resolved configuration, three consumers
+
+`apply` resolves the configuration once and hands the seam, the
+`agent/request-error` hook, `/heal` and the diagnostics **the same mutable options
+object**. `applyWith` can also be called on its own (the tests and the `off` path
+do), so it still resolves a config when none is supplied — but on the entry path
+there is exactly one resolution and one object, and no consumer can hold a
+different rule set from another. `engine.enabledRuleIds` is the single spelling of "which rules are
+armed", replacing the three hand-written filters that had already drifted apart.
+
+The legacy toggles from item 4 are folded into `rules` during resolution rather
+than deleted, because `0.1.0` published them and the settings card still renders
+them: `dropEmptyToolNames` is an alias for `tool-call-name`, `dropOrphanedResults`
+for `orphan-tool-result`, and an explicit `rules.<id>.enabled` always wins. The
+alternatives — remove the switches, or leave them inert and document it — were
+both worse: the first breaks a published surface for no behavioural gain, and the
+second ships a UI that lies.
+
+Unknown top-level keys are now rejected, as the module always claimed. The
+failure that motivates it is the quietest one in the plugin: a typo like
+`modee: 'check'` used to leave `fail-safe` silently in force while the operator
+believed audit mode was armed.
+
+### J.6 Evidence
+
+- `test/naming.test.ts` — the identity table above, including a scan for the
+  retired token.
+- `test/config.test.ts` — legacy-alias folding, explicit-`rules` precedence, and
+  unknown-key rejection.
+- `test/reactive.test.ts` — audit-only mode does not repair; a rule disabled by
+  `rules` or by the legacy toggle does not fire on a rejected request.
+- `test/command.test.ts` — `/heal` reports a defect it was configured not to
+  repair and names the disabled rule; `/heal` never changes the mode;
+  `/heal auto on` restores the configured mode; a second repair pass is a no-op.
+
+### J.7 What the adversarial review caught
+
+An independent review pass was run against the finished tree, and it found four
+things this document would otherwise have claimed falsely. They are recorded here
+because each one is a _class_ of defect, not a typo.
+
+**1. `/heal auto on` and `/heal auto off` were decorative (fixed).** `install`
+is handed a mode **getter**, and its `setMode` wrote a `dynamicMode` field that
+getter never reads. The real value was `applyWith`'s `currentMode`, which nothing
+ever reassigned on the installed path. So both commands printed success and
+changed nothing: the seam kept rewriting in `heal` mode after `auto off`, and the
+reactive hook kept retrying. Every `/heal` test used a mock controller with a
+working `setMode`, and every reactive test used a boot mode, so nothing exercised
+the join. Fixed by pointing the handle's setter at `currentMode`, and pinned by
+four tests that drive the real `apply` and then call the seam and the hook
+(`test/reactive.test.ts` → "a runtime mode change reaches the seam"), each of
+which fails when the one-line fix is reverted.
+
+**2. The settings card was restart-only (fixed).** Every `Config` field is
+`.volatile()`, which is the Harness's contract for "this value may change while
+the plugin runs"; the host commits the change without remounting and dispatches
+`loader/volatile-update`. `apply` read the settings once and never subscribed, so
+the two switches this session made real — and the mode control — would only have
+taken effect after a restart. Fixed by subscribing, re-resolving the same raw
+config (the volatile values live behind `.get()`), and rewriting the shared
+options object in place, which the engine observes because it reads
+`options.rules[id]` per pass. An invalid update keeps the previous configuration
+and says so; a `mode: off` boot cannot be armed from the card and says that too.
+
+**3. `check` mode contradicted `/heal` (fixed in the document).** The automatic
+paths were gated on `check` — that was the defect §J.4 item 6 records — but the
+manual command still wrote the projection, and the README claimed "no repair
+happens in this mode". The resolution is a distinction worth stating: modes govern
+**automatic** behaviour, and `/heal` is an explicit request, so it runs in every
+mode including `check` and `off`. The README now says exactly that instead of
+claiming a read-only mode while shipping a command that writes.
+
+**4. The privacy guard was hiding a real leak (fixed).** `test/no-machine-paths.ts`
+carried this author's real home directory — a username and an internal project
+name — in its own doc comment, from the first commit of a public repository, and
+could never report it because the guard excludes itself. The literal is not
+repeated here: writing it down again would re-leak it, which is the whole point. The example is now a
+neutral placeholder, and the guard also scans `.svg` and `.py`, which this session
+added and which it previously did not read at all.
+
+One finding was deliberately **not** fixed: the settings card renders the raw
+legacy boolean, so a profile that disables `tool-call-name` through
+`rules.<id>.enabled: false` still shows the switch as on (the effect is correct;
+the card is what lies). Making the card resolve rule state means giving
+`lib/client.js` the config schema, which is a redesign of the hand-written bundle
+rather than a fix; it is recorded as a known limitation instead.

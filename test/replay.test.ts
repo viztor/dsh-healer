@@ -37,6 +37,9 @@ const history: readonly MessageLike[] = readJson<readonly FixtureMessage[]>('his
 const stream = readJson<{ readonly note?: string; readonly stream: readonly unknown[] }>(
   'stream-4810.json',
 );
+const interleavedFixture = readJson<FixtureMessage>('interleaved-assistant.json');
+/** The captured turn as a history, which is how the healer receives it. */
+const interleaved: readonly MessageLike[] = [interleavedFixture];
 
 const healer = createHealer(DEFAULT_RULES);
 
@@ -67,6 +70,27 @@ function assertProviderValid(messages: readonly MessageLike[], label: string): v
       `${label}: tool result at ${index} ("${String(message.toolCallId)}") has no surviving call`,
     );
   });
+  // The mirror invariant: a strict provider also rejects an assistant tool call
+  // whose result is not in the next message. A trailing run is exempt — it may
+  // still be executing — which is the rule's tail guard.
+  const calls = toolCalls(messages);
+  const orphans: string[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (message.role !== 'assistant') continue;
+    const inMessage = calls.filter((call) => call.messageIndex === index);
+    if (inMessage.length === 0) continue;
+    const answered = new Set<string>();
+    let end = index + 1;
+    for (; end < messages.length; end += 1) {
+      const next = messages[end]!;
+      if (next.role !== 'tool') break;
+      if (next.toolCallId !== undefined) answered.add(String(next.toolCallId));
+    }
+    if (end >= messages.length) continue;
+    for (const call of inMessage) if (!answered.has(call.id)) orphans.push(call.id);
+  }
+  assert.deepEqual(orphans, [], `${label}: unanswered tool call(s)`);
 }
 
 describe('fixture contract', () => {
@@ -235,5 +259,53 @@ describe('replay of the real incident history', () => {
       assert.doesNotMatch(text, /\/home\/[a-z]/, `${name} must not leak a home path`);
       assert.doesNotMatch(text, /C:\\Users/, `${name} must not leak a home path`);
     }
+  });
+});
+
+describe('replay of the reported interleaved-tool_use turn', () => {
+  it('captures the real shape: a text block between two tool calls', () => {
+    assert.equal(interleaved.length, 1);
+    const message = interleaved[0]!;
+    assert.equal(message.role, 'assistant');
+    assert.deepEqual(
+      message.content.map((block) => (block as { type: string }).type),
+      ['reasoning', 'tool-call', 'text', 'tool-call'],
+      'the interleaving is the evidence; the text itself is elided',
+    );
+    const calls = toolCalls(interleaved);
+    assert.deepEqual(
+      calls.map((call) => call.id),
+      ['call_c0ab73a25a4a4ac696633759', 'call_a2ec05782c8549308755f35f'],
+    );
+  });
+
+  it('normalises the turn into one final run of calls', () => {
+    const report = healer.heal(interleaved);
+    assert.deepEqual(
+      report.applied.map((fix) => `${fix.ruleId}:${fix.action}`),
+      ['tool-call-order:replace'],
+    );
+    assert.deepEqual(
+      report.messages[0]!.content.map((block) => (block as { type: string }).type),
+      ['reasoning', 'text', 'tool-call', 'tool-call'],
+    );
+  });
+
+  it('does not need a missing result to explain the failure', () => {
+    // The incident's next message paired both ids; nothing was orphaned. This is
+    // why the repair is a reorder, not a drop.
+    const calls = new Set(toolCalls(interleaved).map((call) => call.id));
+    assert.equal(calls.size, 2);
+    assert.equal(
+      healer.check(interleaved).some((finding) => finding.ruleId === 'orphan-tool-call'),
+      false,
+    );
+  });
+
+  it('is idempotent over the captured turn', () => {
+    const once = healer.heal(interleaved);
+    const twice = healer.heal(once.messages);
+    assert.deepEqual(twice.applied, []);
+    assert.equal(twice.messages, once.messages);
   });
 });

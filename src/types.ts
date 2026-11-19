@@ -73,11 +73,29 @@ export interface ContentDetectContext {
  */
 export interface MessageDetectContext {
   readonly phase: 'message';
-  /** Index into the list the pass was given. */
+  /** Index into the list the pass was given (the coordinates a finding reports). */
   readonly index: number;
-  /** Every surviving message, post content phase. The input array when unchanged. */
+  /**
+   * Index of this message in {@link messages}.
+   *
+   * The two differ once an earlier message rule dropped a message: `index` stays
+   * the original position, which is what `Finding.messageIndex` and the projection
+   * alignment need, while this is the position in the list handed to `detect`. A
+   * rule that reads its neighbours must use this one. The engine always supplies
+   * it; a test double may omit it, in which case the two coincide.
+   */
+  readonly listIndex?: number;
+  /**
+   * The list as this rule pass sees it: post content phase, with earlier message
+   * rules' drops removed and their replacements materialised. The input array when
+   * no earlier rule changed anything.
+   */
   readonly messages: readonly MessageLike[];
-  /** Ids of tool calls that survived the content phase. */
+  /**
+   * Ids of tool calls in {@link messages}, derived lazily on its first read.
+   * "Survived" means survived the content phase and any earlier message-rule
+   * replacement.
+   */
   readonly survivingToolCallIds: ReadonlySet<string>;
 }
 
@@ -213,6 +231,12 @@ export interface HealableSession {
       readonly projectedMessages?: Map<number, unknown>;
       contentGeneration?: number;
     };
+    /**
+     * The harness's own event → message projection (`SurfaceManager`), or absent
+     * on a test double. Reading it is how a caller maps a message back to its
+     * surface sequence without re-implementing `deriveMessages`.
+     */
+    deriveEventMessage?(event: unknown): unknown;
   };
   deriveMessages?(): MessageLike[];
 }

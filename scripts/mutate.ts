@@ -108,9 +108,29 @@ const MUTATIONS: readonly Mutation[] = [
   {
     name: 'engine: let a message rule see the pre-content-phase list',
     file: 'src/engine.ts',
-    find: '    const list = (base ??= projectContent());',
-    replace: '    const list = (base ??= messages);',
+    find: '    const baseList = (base ??= projectContent());',
+    replace: '    const baseList = (base ??= messages);',
     caughtBy: 'engine: cascade into the message phase',
+  },
+  {
+    // The id index is lazy because only one shipped message rule reads it. An
+    // eager rebuild per message rule is a per-pass allocation the clean path does
+    // not need — the zero-copy gate owns that invariant.
+    name: 'engine: build the surviving-id index eagerly for every message rule',
+    file: 'src/engine.ts',
+    find: '      return (ids ??= collectToolCallIds(idsFor ?? []));',
+    replace: '      return collectToolCallIds(idsFor ?? []);',
+    caughtBy: 'scale: the only per-message allocation left is the surviving-id index',
+  },
+  {
+    // The cascade inside one pass: a later message rule must judge the message an
+    // earlier rule replaced, or the stranded result is only removed on a second
+    // pass (idempotence) and the repaired history is still provider-invalid.
+    name: 'engine: hide earlier message replacements from later message rules',
+    file: 'src/engine.ts',
+    find: '            if (!replaced.has(index)) return message;',
+    replace: '            return message;',
+    caughtBy: 'fuzz: I2 no tool result is stranded; I3 healing is idempotent',
   },
   {
     name: 'patch: never re-mark a repaired request',
@@ -311,6 +331,50 @@ const MUTATIONS: readonly Mutation[] = [
     find: '  if (!isMembershipSet(surviving)) return undefined;',
     replace: '  if (surviving === undefined) return undefined;',
     caughtBy: 'rule/orphan-tool-result: non-Set input',
+  },
+  {
+    name: 'rule/tool-call-order: treat a standard text-then-calls turn as interleaved',
+    file: 'src/rules/tool-call-order.ts',
+    find: '  if (calls === 0 || interleavedAt < 0) return undefined;',
+    replace: '  if (calls === 0) return undefined;',
+    caughtBy: 'rule/tool-call-order: standard turns are untouched',
+  },
+  {
+    name: 'rule/tool-call-order: drop the interleaved content instead of moving it',
+    file: 'src/rules/tool-call-order.ts',
+    find: "  return { action: 'replace', value: { ...judged, content: [...reordered] } };",
+    replace:
+      "  return { action: 'replace', value: { ...judged, content: reordered.filter((block) => isToolCall(block)) } };",
+    caughtBy: 'rule/tool-call-order: repair reorders, never drops',
+  },
+  {
+    name: 'rule/tool-call-order: reverse the blocks instead of the calls-to-the-end reorder',
+    file: 'src/rules/tool-call-order.ts',
+    find: "  return { action: 'replace', value: { ...judged, content: [...reordered] } };",
+    replace:
+      "  return { action: 'replace', value: { ...judged, content: [...reordered].reverse() } };",
+    caughtBy: 'rule/tool-call-order: is idempotent',
+  },
+  {
+    name: 'rule/orphan-tool-call: judge a call that is still in flight',
+    file: 'src/rules/orphan-tool-call.ts',
+    find: '  if (windowEnd >= messages.length) return undefined;',
+    replace: '  if (false) return undefined;',
+    caughtBy: 'rule/orphan-tool-call: tail guard',
+  },
+  {
+    name: 'rule/orphan-tool-call: treat an answered call as orphaned',
+    file: 'src/rules/orphan-tool-call.ts',
+    find: '    if (answered) continue;',
+    replace: '    if (false) continue;',
+    caughtBy: 'rule/orphan-tool-call: answered call survives',
+  },
+  {
+    name: 'rule/orphan-tool-call: drop the whole message instead of the call blocks',
+    file: 'src/rules/orphan-tool-call.ts',
+    find: "  return { action: 'replace', value: { ...judged, content: next } };",
+    replace: "  return { action: 'drop' };",
+    caughtBy: 'rule/orphan-tool-call: repair keeps the rest of the message',
   },
   {
     name: 'rule/empty-assistant-message: drop a non-empty message',

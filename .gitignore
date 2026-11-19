@@ -33,3 +33,11 @@ coverage/
 
 # Package tarballs from `npm pack`
 *.tgz
+
+# Review renders for feature previews. Chrome screenshots of docs/preview*.svg at
+# canvas size and at the size the plugin page shows them; they document a review,
+# they are not shipped assets. Regenerate them with scripts/build-preview.py.
+.preview-review/
+
+# Bytecode from the artwork generator (scripts/build-preview.py)
+__pycache__/

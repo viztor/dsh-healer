@@ -1,0 +1,31 @@
+{
+  "seq": 7521,
+  "role": "assistant",
+  "content": [
+    {
+      "type": "reasoning",
+      "text": "<text elided>"
+    },
+    {
+      "type": "tool-call",
+      "id": "call_c0ab73a25a4a4ac696633759",
+      "name": "bash",
+      "arguments": "{}"
+    },
+    {
+      "type": "text",
+      "text": "<text elided>"
+    },
+    {
+      "type": "tool-call",
+      "id": "call_a2ec05782c8549308755f35f",
+      "name": "bash",
+      "arguments": "{}"
+    }
+  ],
+  "source": {
+    "kind": "model",
+    "provider": "qoder-cn",
+    "model": "gfmodel"
+  }
+}

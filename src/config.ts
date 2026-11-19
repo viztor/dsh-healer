@@ -75,15 +75,29 @@ export const Config: unknown = z
           "Operating mode: 'fail-safe' (non-intrusive auto-retry on 400 error), 'heal' (proactive sanitization), 'check' (audit only), or 'off' (disabled).",
         )
         .volatile(),
+      onFindings: z
+        .union([z.const('silent'), z.const('log'), z.const('throw')])
+        .default('log')
+        .description('What a pass does with what it found: stay quiet, log it, or throw.')
+        .volatile(),
+      strictRuleIds: z
+        .boolean()
+        .default(true)
+        .description('Reject a configuration that names a rule id this build does not ship.')
+        .volatile(),
       dropEmptyToolNames: z
         .boolean()
         .default(true)
-        .description('Drop tool calls with an empty name string produced by assembler defects.')
+        .description(
+          'Drop tool calls with an empty name string produced by assembler defects. Alias for the tool-call-name rule.',
+        )
         .volatile(),
       dropOrphanedResults: z
         .boolean()
         .default(true)
-        .description('Drop orphaned tool results answering calls that were dropped.')
+        .description(
+          'Drop orphaned tool results answering calls that were dropped. Alias for the orphan-tool-result rule.',
+        )
         .volatile(),
     })
   : undefined;
@@ -142,16 +156,69 @@ function unwrapVolatile<T>(value: T): unknown {
   return value;
 }
 
+/** Every top-level key this build accepts. */
+const CONFIG_KEYS = [
+  'mode',
+  'onFindings',
+  'strictRuleIds',
+  'rules',
+  'dropEmptyToolNames',
+  'dropOrphanedResults',
+] as const;
+
+/**
+ * The published per-rule booleans, mapped to the rule each one controls.
+ *
+ * `0.1.0` shipped these two keys in the settings card, and they were read by
+ * nothing: toggling "Clean empty tool names" off left the `tool-call-name` rule
+ * running. They are a **legacy alias** now, folded into `rules` during
+ * resolution so the seam, the reactive hook, `/heal` and the settings card all
+ * consult one resolved rule set. An explicit `rules.<id>.enabled` wins, because
+ * it is the more specific control.
+ *
+ * The ids are literals rather than imports to keep this module free of the rule
+ * set; `test/config.test.ts` asserts each one names a rule that actually ships.
+ */
+const LEGACY_RULE_ALIASES = {
+  dropEmptyToolNames: 'tool-call-name',
+  dropOrphanedResults: 'orphan-tool-result',
+} as const;
+
 /**
  * Validate and normalise raw settings.
  *
  * Unknown top-level keys and malformed rule entries are rejected rather than
- * ignored, so a mistake surfaces at startup with a precise message.
+ * ignored, so a mistake surfaces at startup with a precise message. The failure
+ * this prevents is the quietest one in the plugin: a typo such as
+ * `modee: 'check'` would otherwise leave the default mode in force while the
+ * operator believes they armed audit mode.
  */
 export function resolveConfig(raw: unknown): HealConfig {
   if (raw === undefined || raw === null) return DEFAULT_CONFIG;
   if (!isRecord(raw)) {
     throw new ConfigError(`dsh-healer: config must be an object, got ${typeof raw}`);
+  }
+
+  const unknownKeys = Object.keys(raw).filter(
+    (key) => !(CONFIG_KEYS as readonly string[]).includes(key),
+  );
+  if (unknownKeys.length > 0) {
+    throw new ConfigError(
+      `dsh-healer: unknown config key(s): ${unknownKeys.join(', ')}. ` +
+        `Known keys: ${CONFIG_KEYS.join(', ')}`,
+    );
+  }
+
+  // Legacy booleans are read with the same unwrapping as every other field, so a
+  // schemastery volatile wrapper does not look like a non-boolean.
+  const aliasedRules: Record<string, boolean> = {};
+  for (const [key, ruleId] of Object.entries(LEGACY_RULE_ALIASES)) {
+    const value = unwrapVolatile((raw as Record<string, unknown>)[key]);
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') {
+      throw new ConfigError(`dsh-healer: config.${key} must be a boolean`);
+    }
+    aliasedRules[ruleId] = value;
   }
 
   const rawMode = unwrapVolatile(raw.mode);
@@ -200,6 +267,22 @@ export function resolveConfig(raw: unknown): HealConfig {
       enabled,
       ...(value.options === undefined ? {} : { options: unwrapVolatile(value.options) }),
     };
+  }
+
+  // Fold the legacy booleans in last, so an explicit `rules` entry — set either
+  // here or by a later patch layer — always beats the deprecated control.
+  //
+  // Only a **disable** folds. Turning one of these switches on asks for exactly
+  // what the rule already does by default, while pinning it explicitly would
+  // freeze today's default into every operator's config: the formal `Config`
+  // schema carries `.default(true)` for both fields, so the host normalises
+  // "untouched" into "true" before this function ever sees it, and a later
+  // release that flipped a default would silently be overridden by a switch
+  // nobody touched. Explicitly arming a rule stays available as
+  // `rules.<id>.enabled: true`, which says what it means.
+  for (const [ruleId, enabled] of Object.entries(aliasedRules)) {
+    if (enabled) continue;
+    if (rules[ruleId] === undefined) rules[ruleId] = { enabled: false };
   }
 
   return { mode, rules, onFindings, strictRuleIds };

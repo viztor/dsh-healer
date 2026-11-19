@@ -1,335 +1,121 @@
-<div align="center">
-  <p><b>English</b> &nbsp;·&nbsp; <a href="./README.zh.md">简体中文</a></p>
+---
+description: 'Prevent and repair malformed tool calls in DSH sessions so a strict provider cannot permanently poison one.'
+kind: 'package-bundle'
+---
 
-  <img src="icon.svg" alt="Heal on DeepSeek Harness" width="112" />
-  <h1>dsh-healer</h1>
-  <p><b>A zero-copy, non-intrusive Cordis host plugin for DeepSeek Harness.</b><br />Repairs malformed tool-call blocks and orphaned tool results in flight.</p>
+# dsh-healer
 
-  <p>
-    <a href="https://www.npmjs.com/package/dsh-healer"><img src="https://img.shields.io/npm/v/dsh-healer.svg" alt="npm version" /></a>
-    <a href="https://www.npmjs.com/package/dsh-healer"><img src="https://img.shields.io/npm/dm/dsh-healer.svg" alt="npm downloads" /></a>
-    <a href="https://github.com/viztor/dsh-healer/actions/workflows/ci.yml"><img src="https://github.com/viztor/dsh-healer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/viztor/dsh-healer/actions/workflows/release.yml"><img src="https://github.com/viztor/dsh-healer/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
-    <a href="https://github.com/viztor/dsh-healer/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/dsh-healer.svg" alt="license" /></a>
-    <a href="https://nodejs.org"><img src="https://img.shields.io/node/v/dsh-healer.svg" alt="node" /></a>
-  </p>
-</div>
+English | [中文](README.zh.md)
+
+[npm](https://www.npmjs.com/package/dsh-healer) · [GitHub](https://github.com/viztor/dsh-healer)
+
+## Summary
+
+Heal keeps a session's model-visible history valid in three layers. It stops `BlockAssembler` fabricating a tool call whose name was never streamed (the cause), repairs the session's message projection before each step's request is derived (the symptom), and keeps a narrow outbound seam patch for the one repair the projection cannot express — a whole-message drop. Healthy traffic passes through untouched. In the default `fail-safe` mode the plugin acts only after a provider rejects a request, repairs the session's model-visible history in memory, and lets the agent loop retry. The durable session log is never rewritten.
+
+## Table of Contents
+
+- [Use this package](#use-this-package)
+- [Understand the implementation](#understand-the-implementation)
+- [Further Exploration](#further-exploration)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
 
 ---
 
-It repairs malformed outbound tool-call blocks (`name: ""`) and orphaned tool
-results, without rewriting durable session logs and without touching healthy
-conversations. Normal requests pass through untouched; recovery runs only after a
-provider actually rejects one.
+<a id="use-this-package"></a>
 
-## The Problem
+## Use this package
 
-While streaming from `@deepseek-ai/dsh-llm`, an interrupted or incomplete tool
-call can arrive as a bare `block-start` carrying no name. The harness's
-`BlockAssembler` then fabricates a placeholder block rather than rejecting the
-incomplete call:
-
-```json
-{
-  "type": "tool-call",
-  "id": "call-3",
-  "name": "",
-  "arguments": ""
-}
-```
-
-Two things follow, and the second is what makes the failure permanent:
-
-1. **The block is appended to the durable session log.** History in DSH is
-   append-only, so every later request re-sends it.
-2. **Strict providers reject the whole request before inference**
-   (`inputTokens: 0, outputTokens: 0`):
-
-   ```text
-   400 INVALID_ARGUMENT: Request contains an invalid argument.
-   Field required: messages.N.content.M.tool_use.name
-   ```
-
-   Retrying cannot help, because the poison is in the history the retry replays.
-   In a long session, every attempt fails until the block is removed.
-
----
-
-## How Heal Solves It
-
-Two independent paths, one proactive and one reactive. Normal traffic uses
-neither.
-
-```
-  request
-     │
-     ├─ 200 OK ──────────► stream returned to the agent loop by identity
-     │                     (never wrapped, buffered or re-emitted)
-     │
-     └─ 400 rejected
-           │
-           └─ dsh-agent-loop dispatches "agent/request-error"
-                 │
-                 └─ dsh-healer
-                       ├─ is the failure a recoverable invalid-request rejection?
-                       ├─ heal the session's model-visible messages
-                       ├─ project each change into
-                       │    session.surfaceManager._state.projectedMessages
-                       └─ return { kind: "retry" }
-                             │
-                             └─ the loop re-derives the request and retries
-```
-
-### 1. Healthy traffic is untouched (`mode: "fail-safe"`, the default)
-
-No proactive transformation runs on a healthy request. The outbound options
-object is forwarded to the provider as-is, and the provider's stream is returned
-by identity — not wrapped, buffered or re-emitted. First-token latency and KV
-cache alignment are unchanged by construction, and there is a test that asserts
-the returned value _is_ the provider's stream.
-
-### 2. A rejected request is repaired, then retried
-
-When a provider rejects a request, `dsh-agent-loop` dispatches the
-`agent/request-error` waterfall and retries the step if a listener returns
-`{ kind: 'retry' }`. Heal's listener:
-
-1. Checks the failure is a recoverable invalid-request rejection.
-2. Heals the session's model-visible messages.
-3. Projects each changed message into
-   `session.surfaceManager._state.projectedMessages` — the store the harness
-   folds into `deriveMessages()`.
-4. Returns `{ kind: 'retry' }`.
-
-The repair is therefore **durable for the session**, not just for one request:
-every later request, including auxiliary calls such as compaction and session
-titling, sees clean history. The append-only `.zstd` log is never rewritten, so
-sequence numbers and the GUI projection cache stay consistent.
-
-### 3. `/heal` for inspection and manual repair
-
-| Command              | Effect                                                              |
-| -------------------- | ------------------------------------------------------------------- |
-| **`/heal`**          | Audits the session, and repairs it in place when defects are found. |
-| **`/heal auto on`**  | Enables reactive recovery (the `fail-safe` mode).                   |
-| **`/heal auto off`** | Disables it; manual repair only, zero background intervention.      |
-| **`/heal status`**   | Shows the active mode and rule set.                                 |
-| **`/heal help`**     | Lists the commands.                                                 |
-
-Output is bilingual, one line per fact. That is a response to a platform limit
-rather than a preference: `CommandInvocation` carries no locale, and the locale
-plugin's `preference` lives in a settings namespace that is unset unless the user
-picks a language explicitly — so a host command handler cannot know which
-language to answer in.
-
-### 4. A settings card in the DSH Web UI
-
-A client module (`lib/client.js`) contributes to the Plugins settings page:
-
-- **Operating mode** — a segmented control: `Fail-Safe (Auto-Retry)`,
-  `Proactive (Heal)`, `Audit Only (Check)`, `Off`.
-- **Repair rules** — switches for empty-name and orphaned-result cleanup.
-
-It is built from DSH's own UI primitives (`SettingsForm`, `SegmentedControl`,
-`Switch`, `DisclosureRow`) and ships English and Simplified Chinese dictionaries.
-
----
-
-## Repair Rules
-
-| Rule ID                   | Phase   | Default     | Behavior                                                                |
-| ------------------------- | ------- | ----------- | ----------------------------------------------------------------------- |
-| `tool-call-name`          | Content | **Enabled** | Drops any tool call whose `name` is missing, empty, or whitespace-only. |
-| `orphan-tool-result`      | Message | **Enabled** | Drops any `role: "tool"` result whose matching tool call was removed.   |
-| `tool-call-arguments`     | Content | Disabled    | Normalizes arguments that are not a valid JSON object into `{}`.        |
-| `empty-assistant-message` | Message | Disabled    | Drops assistant messages that have no remaining content blocks.         |
-
-Content rules execute first; message rules execute second. This ordering allows `orphan-tool-result` to see which calls were dropped by `tool-call-name`.
-
----
-
-## Configuration
-
-In `cordis.patch.yml` or the Web UI:
+In **Plugins → Add plugin**, enter `dsh-healer`, choose **Install**, then **Enable now**. HMR applies the selection live when enabled; otherwise restart the application. From a shell, `dsh plugin --profile web add dsh-healer` records the dependency and the bundle entry in one step. A profile managed by hand needs the package as a dependency plus `dsh-healer` in `dsh.profile.bundles`; the bundle patch is what mounts the plugin. `dsh-healer` reads its settings from its `cordis.patch.yml` row; a profile patch layer applies later and wins:
 
 ```yaml
 - id: dsh-healer
-  name: dsh-healer
   config:
-    mode: fail-safe # fail-safe (default) | heal | check | off
-    onFindings: log # silent | log | throw
-    strictRuleIds: true # validate rule IDs on startup
-    rules:
-      tool-call-name:
-        enabled: true
-      orphan-tool-result:
-        enabled: true
-      tool-call-arguments:
-        enabled: false
-      empty-assistant-message:
-        enabled: false
+    mode: fail-safe # off | check | heal | fail-safe (default)
+    onFindings: log # silent | log (default) | throw
+    rules: { tool-call-order: { enabled: false } } # every rule is individually toggleable
 ```
 
-- **`fail-safe` (Recommended)**: Non-intrusive. Intercepts provider 400 rejections, repairs history in memory, and retries.
-- **`heal`**: Proactive. Sanitizes message history before every outbound request.
-- **`check`**: Audit only. Logs detected defects without modifying requests.
-- **`off`**: Completely disabled.
+`fail-safe` forwards every request untouched and repairs only a rejected one; `heal` cleans every outbound request before dispatch; `check` runs a proactive audit and reports what it finds, then forwards the request unchanged — no automatic repair and no retry happen in this mode, though an explicit `/heal` still writes its in-memory repair; `off` installs no seam patch and runs nothing automatically, though `/heal` still repairs by hand. `onFindings` decides what a proactive pass does with its findings: `silent`, `log`, or `throw` (useful in CI). `strictRuleIds` (default on) rejects a mistyped rule id instead of silently disabling a protection.
+
+`/heal` audits the session and repairs what it finds in memory. It is an explicit request rather than a policy, so it runs in every mode, including `check` and `off`. It never changes the operating mode: the repair lands in the projection, so the next request is already clean; `/heal auto on` restores the mode the host booted with, `fail-safe` or `heal` (a host that booted with `mode: off` has no patch to arm, so it refuses); `/heal auto off` disarms it; `/heal status` shows the mode and rule ids; `/heal doctor` reports the seam, the assembler patch, the `agent/request-error` hook, the `agent/pre-step` projection hook, and the session projection as `OK` or `MISSING` (`—` when the invocation carries no session to inspect); `/heal help` lists the commands. Output is bilingual, one line per fact: the host's command invocation carries no locale. In the Web app, a client bundle adds a Heal settings card to the Plugins page: the operating mode plus two repair switches, which are aliases for the `tool-call-name` and `orphan-tool-result` rules. Saved changes apply to the running plugin without a restart, except that a host which booted with `mode: off` has no patch to arm.
 
 ---
 
-## Installation
+<a id="understand-the-implementation"></a>
 
-### Add to DSH Profile
+## Understand the implementation
 
-In your profile's `package.json` (e.g. `~/.dsh/profiles/web/package.json`):
+<details>
+<summary>Implementation details — click to expand</summary>
 
-```json
-{
-  "dependencies": {
-    "dsh-healer": "link:/path/to/dsh-healer"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": ["dsh-healer"]
-    }
-  }
-}
-```
+Three layers, ordered by how early they act. **Cause:** `BlockAssembler.prototype.assembled` is patched to drop a tool-call block whose `name` was never streamed, instead of emitting `name: ""` — the fabricated block is what poisons a session, and a block that never exists never needs a repair. **Symptom:** `agent/pre-step` runs `repairSessionSurface` before each step's request is derived; `dsh-agent-loop` builds the request from `session.deriveMessages()`, which applies the projection, so the request is valid by construction. **Drop fallback:** `streamWithRegistration` on the `LlmRuntime` prototype, the last point before the runtime builds its wire payload, rewrites the request only when a repair needs a whole-message drop — the projection map can replace a message's content but cannot remove one. A clean request forwards the same object and returns the provider's stream by identity, never wrapped, buffered, or re-emitted. A rewritten request is re-marked with the harness's `markAgentLoopRequest`, because that marker is keyed by object identity.
 
-Or configure via `cordis.patch.yml`:
+Recovery has two paths. The proactive one runs on `agent/pre-step` in `heal` mode. The reactive one listens on the harness's `agent/request-error` waterfall in `fail-safe` and `heal`: it checks that the failure is a recoverable invalid-request rejection, heals the session's model-visible messages, maps each repaired message to its surface sequence through the harness's own `deriveEventMessage`, and writes content repairs into `surfaceManager._state.projectedMessages`. It returns `{ kind: 'retry' }` only when a projection actually landed; a pass that repaired nothing projectable does not resend a byte-identical request.
 
-```yaml
-- insert:
-    - id: dsh-healer
-      name: dsh-healer
-      config:
-        mode: fail-safe
-```
+The rule set runs content rules first, then message rules. On by default: `tool-call-name` (drop a call whose name is missing or blank), `tool-call-order` (move a turn's calls into one contiguous final run, after its text and reasoning, preserving every block), `orphan-tool-call` (drop a call that no result in the next message answers, unless it is still at the end of the history), and `orphan-tool-result` (drop a `role: "tool"` result whose call did not survive the content phase). Off by default: `tool-call-arguments` (normalize arguments that are not a parseable JSON object to `{}`) and `empty-assistant-message` (drop an assistant message left with no content blocks). The durable session log is never rewritten, so event sequences and the GUI projection cache stay consistent. Both repaired shapes come from real failures: a fabricated empty-name call, rejected with `Field required: messages.N.content.M.tool_use.name`, and an interleaved turn, rejected with `tool_use ids were found without tool_result blocks immediately after`. The wire reconstruction and the corpus sweep are in [DECISIONS.md](DECISIONS.md) and [TESTPLAN.md](TESTPLAN.md).
+
+</details>
 
 ---
 
-## Development & Verification
+<a id="further-exploration"></a>
 
-Heal has no runtime dependencies, and Node ≥24 runs the TypeScript sources
-directly — the suite and the developer scripts need no build. Only the published
-entry point is bundled, because the harness loads it through `package.json`.
+## Further Exploration
 
-The whole toolchain is [Vite+](https://viteplus.dev):
-
-```sh
-vp check                     # Format + lint
-vp fmt                       # Format only
-vp lint                      # Lint only
-vp test                      # The suite (Vitest)
-vp test --coverage           # Coverage
-vp test <pattern>            # One file or a name pattern
-
-vp run ci                    # All typechecks + suite + upstream spec
-vp run test:mutation         # Mutation gate (46/46 mutants must be caught)
-vp run test:upstream         # Verify the upstream BlockAssembler fix in a sandbox
-vp run typecheck:src         # Strict typecheck: src/
-vp run typecheck             # Strict typecheck: src/ + test/
-vp run typecheck:scripts     # Strict typecheck: scripts/, upstream/, vite.config.ts
-vp run build                 # Bundle lib/index.js with `vp pack`, verify both artifacts
-vp run audit:session <f>     # Offline audit of a real session.v4.jsonl.zstd log
-```
-
-The suite imports Vitest from `vite-plus/test`, so its types come from the
-toolchain rather than a second, separately-versioned copy of Vitest. A Git hook
-formats and lints staged files; see [Commit conventions](#commit-conventions).
-
-### Releasing
-
-Releases are cut by [release-please](https://github.com/googleapis/release-please).
-It reads the Conventional Commit subjects on `main` (`feat:`, `fix:`, …) and keeps
-a version-bump pull request open with the next version and the changelog. Merging
-that pull request creates the tag and the GitHub Release, which fires
-[`.github/workflows/release.yml`](.github/workflows/release.yml) — the workflow
-checks the tag against `package.json`, runs the full gate and the mutation gate,
-and publishes through npm
-[trusted publishing](https://docs.npmjs.com/trusted-publishers): OIDC, so there
-is no `NPM_TOKEN` secret to leak or rotate.
-
-Two settings live outside this repository, and each is configured once:
-
-1. **`RELEASE_PLEASE_TOKEN`** — a fine-grained PAT with Contents and Pull requests
-   read/write on this repository only, set under _Settings → Secrets and
-   variables → Actions_. Tags created with the built-in `GITHUB_TOKEN` do not
-   trigger downstream workflows, so without the PAT a release looks cut and never
-   publishes. Until the secret exists, the `release-please` job skips with a
-   warning naming it rather than failing every push.
-
-2. **The trusted publisher** —
-   [npmjs.com](https://www.npmjs.com/package/dsh-healer/access) → Trusted
-   Publisher → GitHub Actions:
-
-   | Field                | Value                  |
-   | -------------------- | ---------------------- |
-   | Organization or user | `viztor`               |
-   | Repository           | `dsh-healer`           |
-   | Workflow filename    | `release.yml`          |
-   | Allowed actions      | **tick `npm publish`** |
-
-   The last row is easy to miss: trusted publishers created after 2026-09-03
-   default to `npm stage publish` only, which stages each release for manual
-   approval instead of publishing it.
-
-A local `npm publish --otp=…` remains the break-glass path — it is how the first
-release (0.1.0) went out, before this pipeline existed. Provenance is generated
-automatically: the repository is public, and the publish runs through OIDC from a
-public workflow.
-
-### Commit conventions
-
-Commits follow [Conventional Commits](https://www.conventionalcommits.org),
-enforced by commitlint from a `commit-msg` hook. The types are the standard set;
-release-please derives the next version from the `feat` and `fix` subjects (see
-[Releasing](#releasing)).
-
-Hooks are installed by Vite+:
-
-```sh
-vp hooks enable               # install the dispatcher
-vp hooks status               # show what is active
-VP_GIT_HOOKS=0 git commit …   # skip hooks for one command
-```
-
-The `pre-commit` hook formats and lints **only the staged files**. The full gate
-runs in CI, where it cannot be skipped — a pre-commit hook that takes two minutes
-is one everybody learns to bypass with `--no-verify`, which is worse than a fast
-hook that always runs.
-
-### Quality Metrics
-
-- **Unit & Integration Tests**: the full suite, run on every push by CI.
-- **Mutation Coverage**: **100% (46/46 mutants caught)** across all rules, engine phases, and patch seams.
-- **Typecheck Coverage**: `src/`, `test/`, `scripts/` and `upstream/` are each checked strictly.
-- **Machine Path Leak Guard**: automated scan confirms zero developer machine paths in code or tests.
-- **Upstream Verified**: the root-cause fix for `BlockAssembler.assemble` is tested in an isolated sandbox.
-
-The suite size is deliberately not quoted here: it changes with every test, and a
-number in prose that nothing verifies goes stale silently. The mutant count _is_
-quoted, because `test/spec-conformance.test.ts` reads it back from the gate and
-fails if the documents disagree.
+- [HOW-IT-WORKS.md](HOW-IT-WORKS.md) — the mechanism, predicate by predicate.
+- [DECISIONS.md](DECISIONS.md) — evidence, alternatives, and the decision record.
+- [SPEC.md](SPEC.md) — the original problem statement and its review corrections.
+- [SPEC-DURABLE-REPAIR.md](SPEC-DURABLE-REPAIR.md) — why a repair does not survive a reload, and the options for making it durable.
+- [TESTPLAN.md](TESTPLAN.md) — coverage audit and the limits of the evidence.
+- [WORKFLOW.md](WORKFLOW.md) — the implementation plan and its node gates.
+- [upstream/REPORT.md](upstream/REPORT.md) — the root cause in `@deepseek-ai/dsh-llm` and the proposed fix.
 
 ---
 
-## Upstream Bug Report
+<a id="model-experience"></a>
 
-Heal repairs sessions that are already damaged. The durable fix belongs upstream
-in `@deepseek-ai/dsh-llm`:
+## Model Experience
 
-- [`upstream/REPORT.md`](upstream/REPORT.md) — the root-cause analysis.
-- [`upstream/assembler-fix.ts`](upstream/assembler-fix.ts) — the exact patch,
-  consumed by `pnpm run test:upstream` so it cannot drift from what was tested.
+None, as the package adds no system prompt, tool, or model-visible text of its own; it only removes, reorders, or normalises blocks that are already in the request.
 
-The patch makes `BlockAssembler.assemble()` enforce the invariant the stream
-recorder already enforces — a tool call must carry a non-empty name — instead of
-inventing a name-less call. Failing the step loudly is strictly better than
-writing a block that outlives it.
+#### KV Cache effect
+
+A repair changes only the repaired message and later positions; every message before it is byte-identical, so a provider that caches by prefix can still reuse that prefix. Once the repair is projected, later requests are built from the fixed history, so the prefix stays stable from then on. `fail-safe` sends the original request first, so a healthy session never pays for a changed prefix, and `check` forwards requests byte-identically. Provider cache availability and eviction remain outside the package contract.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **A whole-message drop cannot be projected.** The projection store can replace a node's message but cannot remove a node, so dropping an orphaned result is reported, not applied; when nothing else in the pass projected, the reactive path does not retry a byte-identical request. Block-level repairs can be projected; whole-message drops cannot.
+- **No event bus, no reactive recovery.** A host context without `on()` gets no `agent/request-error` listener; the plugin warns, and only `heal` or `/heal` can repair history there.
+- **The marker bridge is copy-sensitive.** With two copies of `@deepseek-ai/dsh-llm` installed, a request rewritten in `heal` mode may lose its agent-loop marker; the plugin warns instead of refusing, and reactive recovery and `/heal` are unaffected.
+- **Session-surface repair depends on host internals.** The reactive path needs `surfaceManager._state.projectedMessages` and a surface it can walk; without either it projects nothing and does not retry.
+- **A repair lives only as long as the process.** It is written into the loaded session's projection store, not into the log. Reopening the session re-folds the record, so the defect returns and is healed again on the next rejection — the plugin repairs each recurrence rather than the file.
+- **The settings card shows the switch, not the effective rule.** Turning a rule off through `rules.<id>.enabled: false` is honoured by the plugin, but the card's own switch still reads the legacy boolean and shows it as on. The effect is correct; the display is not.
+
+---
+
+<a id="dev-note"></a>
+
+### Dev Note
+
+<details>
+<summary>Maintainer context — click to expand</summary>
+
+The package has no runtime dependencies, and Node ≥24 runs the TypeScript sources directly; only the published entry point is bundled, because DSH loads it through `package.json`. The settings card is the exception: `lib/client.js` is hand-written and ships as-is, `src/client.ts` mirrors its data, and `test/client.test.ts` loads the shipped bundle and asserts the two agree. Releases run through release-please and npm trusted publishing, configured in `.github/workflows/`; commits follow Conventional Commits, enforced by commitlint from a `commit-msg` hook.
+
+- `./node_modules/.bin/vp run ci` — `vp check`, all three typechecks, the suite, and the upstream sandbox check.
+- `./node_modules/.bin/vp run test:upstream` — runs `scripts/verify-upstream-fix.ts`, so the tracked upstream fix cannot drift from what was tested.
+- `./node_modules/.bin/vp run test:mutation` — the mutation gate; 54/54 mutants must be caught.
+- `./node_modules/.bin/vp test` — the suite alone. `vp` is not on `PATH`; use the local binary.
+
+</details>
 
 ---
 
 ## License
 
-MIT © 2026 Leo ([viztor](https://github.com/viztor)) — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

@@ -55,3 +55,24 @@ export async function createMarkerPort(): Promise<MarkerPort> {
     mark: (request) => markers.markAgentLoopRequest(request),
   };
 }
+
+/**
+ * The `LlmRuntime` prototype of the module this bridge loaded.
+ *
+ * Exposed so `apply` can prove the marker bridge and the patched runtime are the
+ * **same physical module**. The marker is identity-keyed — `markAgentLoopRequest`
+ * adds the request object to a process-local `WeakSet`, and `isAgentLoopRequest`
+ * tests membership in that same set — so a second copy of `@deepseek-ai/dsh-llm`
+ * marks each repaired request in a set nothing reads. The failure is silent by
+ * construction: the request is dispatched, the marker is simply never seen.
+ *
+ * This is reachable in practice: a `link:` install points at a checkout that
+ * carries its own dev copy of the package, and it is the host's `NODE_PATH`
+ * (checked first in `loadLlmModule`) that keeps this bridge on the runtime's
+ * copy. When that export is missing, refusing loudly beats losing the marker.
+ */
+export async function markerRuntimePrototype(): Promise<unknown> {
+  const loaded = await loadLlmModule();
+  const runtime = (loaded.LlmRuntime ?? loaded.default) as { prototype?: unknown } | undefined;
+  return runtime?.prototype;
+}

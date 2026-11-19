@@ -68,6 +68,10 @@ const HARNESS = await resolveHarness();
 
 interface HarnessModule {
   LlmRuntime: { prototype: PatchTarget & { stream(options: StreamOptions): unknown } };
+  BlockAssembler: new () => {
+    push(chunk: unknown): void;
+    blocks(): readonly unknown[];
+  };
   isAgentLoopRequest(request: unknown): boolean;
   markAgentLoopRequest<T>(request: T): T;
 }
@@ -391,3 +395,51 @@ describe(
     });
   },
 );
+
+describe.skipIf(harness === undefined)('assembler patch · real BlockAssembler', () => {
+  /** Feed one tool-call block, optionally naming it, and return the blocks. */
+  function assembleToolCall(name?: string): readonly unknown[] {
+    const assembler = new harness!.BlockAssembler();
+    assembler.push({ type: 'block-start', index: 0, blockType: 'tool-call' });
+    assembler.push({
+      type: 'tool-call-delta',
+      index: 0,
+      id: 'call_x',
+      ...(name === undefined ? {} : { name }),
+      argumentsDelta: '{"command":"ls"}',
+    });
+    assembler.push({ type: 'finish', reason: { kind: 'stop' } });
+    return assembler.blocks();
+  }
+
+  it('drops a tool call whose name was never streamed', async () => {
+    const { installAssemblerPatch } = await import('../src/assembler.ts');
+    const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);
+    try {
+      assert.deepEqual(assembleToolCall(), [], 'the fabricated empty-name call must be gone');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('keeps a tool call that was named', async () => {
+    const { installAssemblerPatch } = await import('../src/assembler.ts');
+    const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);
+    try {
+      const blocks = assembleToolCall('bash');
+      assert.equal(blocks.length, 1);
+      assert.equal((blocks[0] as { name?: string }).name, 'bash');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('restores the original behaviour on dispose', async () => {
+    const { installAssemblerPatch } = await import('../src/assembler.ts');
+    const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);
+    handle.dispose();
+    const blocks = assembleToolCall();
+    assert.equal(blocks.length, 1, 'the unpatched assembler fabricates the block again');
+    assert.equal((blocks[0] as { name?: string }).name, '');
+  });
+});

@@ -205,6 +205,28 @@ describe('HOW-IT-WORKS §4.3 — message phase', () => {
     ]);
     assert.equal(sawIds.has('from-user'), false, 'a user-role tool call must not count');
   });
+
+  it('surviving tool-call ids include the forward-compatible `tool_use` tag', () => {
+    // The content rules accept both tags, so the id index must too: otherwise a
+    // `tool_use`-tagged call looks missing and `orphan-tool-result` would drop a
+    // result that answers a real call.
+    let sawIds: ReadonlySet<string> = new Set();
+    const inspector: Rule = {
+      ...messageRule('inspector', () => ({ action: 'keep' })),
+      detect: (_message, ctx) => {
+        sawIds = (ctx as { survivingToolCallIds: ReadonlySet<string> }).survivingToolCallIds;
+        return undefined;
+      },
+    };
+    createHealer([inspector]).heal([
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'tu-1', name: 'bash', arguments: '{}' }],
+      },
+      { role: 'tool', toolCallId: 'tu-1', content: [] },
+    ]);
+    assert.equal(sawIds.has('tu-1'), true, 'a tool_use-tagged call must count as surviving');
+  });
 });
 
 describe('HOW-IT-WORKS §4.5 — identity guarantees', () => {
@@ -301,10 +323,17 @@ describe('HOW-IT-WORKS §4.0 — fail safe on a malformed list', () => {
 describe('HOW-IT-WORKS §5 — shipped rule defaults', () => {
   const byId = new Map(DEFAULT_RULES.map((rule) => [rule.id, rule]));
 
-  it('lists exactly the four documented rules, in the documented order', () => {
+  it('lists exactly the six documented rules, in the documented order', () => {
     assert.deepEqual(
       DEFAULT_RULES.map((rule) => rule.id),
-      ['tool-call-name', 'tool-call-arguments', 'orphan-tool-result', 'empty-assistant-message'],
+      [
+        'tool-call-name',
+        'tool-call-arguments',
+        'tool-call-order',
+        'orphan-tool-call',
+        'orphan-tool-result',
+        'empty-assistant-message',
+      ],
     );
   });
 
@@ -312,6 +341,8 @@ describe('HOW-IT-WORKS §5 — shipped rule defaults', () => {
     const documented: [string, string, string[], boolean][] = [
       ['tool-call-name', 'content', ['assistant'], true],
       ['tool-call-arguments', 'content', ['assistant'], false],
+      ['tool-call-order', 'message', ['assistant'], true],
+      ['orphan-tool-call', 'message', ['assistant'], true],
       ['orphan-tool-result', 'message', ['tool'], true],
       ['empty-assistant-message', 'message', ['assistant'], false],
     ];
@@ -324,7 +355,7 @@ describe('HOW-IT-WORKS §5 — shipped rule defaults', () => {
     }
   });
 
-  it('the default healer enables exactly the two documented rules', () => {
+  it('the default healer enables exactly the four documented rules', () => {
     const report = createHealer(DEFAULT_RULES).heal([assistant([{ type: 'text', text: 'x' }])]);
     const disabled = report.skipped
       .filter((entry) => entry.reason === 'disabled')

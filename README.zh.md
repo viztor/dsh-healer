@@ -1,274 +1,121 @@
-<div align="center">
-  <p><a href="./README.md">English</a> &nbsp;·&nbsp; <b>简体中文</b></p>
+---
+description: '在 DSH 会话中预防并修复畸变的工具调用，避免一次坏生成让会话永久不可用。'
+kind: 'package-bundle'
+---
 
-  <img src="icon.svg" alt="Heal on DeepSeek Harness" width="112" />
-  <h1>dsh-healer</h1>
-  <p><b>DeepSeek Harness（DSH）零拷贝、非侵入式 Cordis 宿主自愈插件。</b><br />在飞行中修复畸变的工具调用块与孤立工具结果。</p>
+# dsh-healer
 
-  <p>
-    <a href="https://www.npmjs.com/package/dsh-healer"><img src="https://img.shields.io/npm/v/dsh-healer.svg" alt="npm 版本" /></a>
-    <a href="https://www.npmjs.com/package/dsh-healer"><img src="https://img.shields.io/npm/dm/dsh-healer.svg" alt="npm 下载量" /></a>
-    <a href="https://github.com/viztor/dsh-healer/actions/workflows/ci.yml"><img src="https://github.com/viztor/dsh-healer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/viztor/dsh-healer/actions/workflows/release.yml"><img src="https://github.com/viztor/dsh-healer/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
-    <a href="https://github.com/viztor/dsh-healer/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/dsh-healer.svg" alt="许可协议" /></a>
-    <a href="https://nodejs.org"><img src="https://img.shields.io/node/v/dsh-healer.svg" alt="Node" /></a>
-  </p>
-</div>
+[English](README.md) | 中文
+
+[npm](https://www.npmjs.com/package/dsh-healer) · [GitHub](https://github.com/viztor/dsh-healer)
+
+## 概述
+
+Heal 分三层保持会话的模型可见历史始终有效：阻止 `BlockAssembler` 伪造出从未收到名称的工具调用（病因），在每一步请求生成之前修复会话的消息投影（症状），并保留一个范围很窄的出站接缝补丁，用于投影无法表达的整条消息删除。正常请求原样透传。默认的 `fail-safe` 模式只在服务商拒绝请求后介入：在内存中修复当前会话的模型可见历史，再交由智能体主循环重试。磁盘上的会话日志始终不被改写。
+
+## 目录
+
+- [使用此包](#use-this-package)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与暂缓工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
 
 ---
 
-自动修复发往大模型的请求历史中畸变的空名称工具调用（`name: ""`）及未配对的
-孤立工具结果：正常请求原样透传，仅在模型服务商真正拒绝请求后才介入恢复。
+<a id="use-this-package"></a>
 
-## 解决的问题
+## 使用此包
 
-在 `@deepseek-ai/dsh-llm` 的模型流式传输过程中，若工具调用被意外中断或生成不完整，可能仅产生一个空的 `block-start`。DSH 的 `BlockAssembler`（组装器）会将该碎片误拼装为一个畸变的工具调用块：
-
-```json
-{
-  "type": "tool-call",
-  "id": "call-3",
-  "name": "",
-  "arguments": ""
-}
-```
-
-这会导致两个连环问题：
-
-1. **会话历史永久毒化**：该异常块被直接写入追加式持久化会话日志（`session.v4.jsonl.zstd`）。由于会话历史不可篡改，之后的每一次用户对话与请求都会带上这个损坏的工具块。
-2. **模型提供商 400 报错拦截**：主流模型服务商（如 Gemini、Anthropic Messages、OpenAI 接口）在收到包含空名称工具调用的上下文时，会在推理前直接拒绝请求（`inputTokens: 0, outputTokens: 0`）：
-   ```text
-   400 INVALID_ARGUMENT: Request contains an invalid argument.
-   Field required: messages.N.content.M.tool_use.name
-   ```
-   此时用户即使多次点击「继续执行目标」或输入 `continue`，请求依然会因历史坏块被拒绝，导致长会话永久卡死。
-
----
-
-## 核心设计与架构
-
-Heal 采用**非侵入式故障自愈（Fail-Safe）**多层防御体系，在保证正常对话 0 干扰的前提下实现全自动恢复。
-
-```
-  模型请求
-     │
-     ├─ 200 OK ──────────► 响应流按原对象返回给智能体主循环
-     │                     （不包装、不缓冲、不重放）
-     │
-     └─ 400 被拒绝
-           │
-           └─ dsh-agent-loop 派发 "agent/request-error"
-                 │
-                 └─ dsh-healer
-                       ├─ 判断是否为可恢复的无效请求错误
-                       ├─ 修复会话中模型可见的消息
-                       ├─ 将每条变更投影进
-                       │    session.surfaceManager._state.projectedMessages
-                       └─ 返回 { kind: "retry" }
-                             │
-                             └─ 主循环重新推导请求并重试
-```
-
-### 1. 正常请求 0 介入 (`mode: "fail-safe"`)
-
-在默认的 `fail-safe` 模式下，Heal 对正常请求**不做任何主动拦截或预处理**。所有请求原样直发模型提供商，不增加任何额外 await、缓冲区或首字延迟（TTFT），也不破坏 KV Cache 命中。
-
-### 2. 原生 DSH 故障后自动修复钩子
-
-当且仅当模型提供商因历史坏块返回 400 拒绝时：
-
-1. `dsh-agent-loop` 触发 `agent/request-error` 事件瀑布流。
-2. Heal 捕获该错误，扫描当前会话历史中的异常调用（`name: ""`）与孤立工具结果。
-3. Heal 利用 DSH 原生机制在内存中对会话表层完成清洁投影（`session.surfaceManager._state.projectedMessages`）。
-4. Heal 返回 `{ kind: 'retry' }`，智能体主循环捕获后立即以清洗后的整洁消息重新发起请求。
-5. **不修改磁盘日志**：避免直接改写 `.zstd` 造成的序列号错位或 Web 界面会话丢失问题，缓存与界面 100% 保持同步。
-
-### 3. 原生 `/heal` 快捷斜杠指令
-
-在输入框输入 `/heal` 即可直接审计与管理当前会话：
-
-| 指令                 | 作用                             | 说明 / 效果                                                                      |
-| -------------------- | -------------------------------- | -------------------------------------------------------------------------------- |
-| **`/heal`**          | 审计当前会话并立即应用内存修复。 | 给出中英双语的诊断报告，列出扫描消息数、坏块数量，并立即在内存表层完成清洁投影。 |
-| **`/heal auto on`**  | 开启自动故障自愈。               | 发生 400 错误时自动拦截坏块、自动修复并无缝重试。                                |
-| **`/heal auto off`** | 关闭自动故障自愈。               | 后台保持 0 介入，仅支持手动执行 `/heal` 修复。                                   |
-| **`/heal status`**   | 查看当前配置与规则。             | 显示当前运行模式（`fail-safe` 或 `off`）与生效的修复规则。                       |
-| **`/heal help`**     | 查看帮助说明。                   | 列出所有可用指令。                                                               |
-
-### 4. 完整的 Web UI 交互卡片
-
-内置客户端模块（`lib/client.js`），在 DSH 的「插件管理」页面中直接呈现原生设置卡片：
-
-- **运行模式**：分段控制器（`自动自愈 (Fail-Safe)`、`主动拦截 (Heal)`、`仅检测记录 (Check)`、`完全关闭 (Off)`）。
-- **自愈规则**：空工具名清理开关、孤立结果清理开关。
-- 完全采用 DSH 原生 UI 组件（`SettingsForm`, `SegmentedControl`, `Switch`, `DisclosureRow`）开发。
-
----
-
-## 自愈规则清单
-
-| 规则标识 (ID)             | 阶段             | 默认状态      | 行为说明                                               |
-| ------------------------- | ---------------- | ------------- | ------------------------------------------------------ |
-| `tool-call-name`          | 内容级 (Content) | **开启 (On)** | 剔除 `name` 为空、仅含空格或缺失的异常工具调用块。     |
-| `orphan-tool-result`      | 消息级 (Message) | **开启 (On)** | 剔除对应的工具调用已被移除的孤立 `role: "tool"` 结果。 |
-| `tool-call-arguments`     | 内容级 (Content) | 关闭 (Off)    | 将非标准 JSON 对象的工具调用参数标准化为 `{}`。        |
-| `empty-assistant-message` | 消息级 (Message) | 关闭 (Off)    | 剔除内容块被完全清空后的空 assistant 消息。            |
-
-内容规则先于消息规则执行。这种顺序确保 `orphan-tool-result` 能够准确识别哪些工具调用已被 `tool-call-name` 移除，避免级联破坏。
-
----
-
-## 配置示例
-
-在 `cordis.patch.yml` 或 Web UI 中配置：
+在**插件 → 添加插件**中输入 `dsh-healer`，选择**安装**，再选择**立即启用**。开启 HMR 时即时生效；否则请重启应用。命令行下，`dsh plugin --profile web add dsh-healer` 会一步写入依赖与 bundle 条目。手工管理 profile 时，需要把该包列为依赖，并把 `dsh-healer` 加入 `dsh.profile.bundles`；真正挂载插件的是它自带的 bundle 补丁。`dsh-healer` 从自己的 `cordis.patch.yml` 行读取配置；profile 的补丁层后应用、优先级更高，因此宿主拥有最终决定权：
 
 ```yaml
 - id: dsh-healer
-  name: dsh-healer
   config:
-    mode: fail-safe # fail-safe (默认推荐) | heal | check | off
-    onFindings: log # silent | log | throw
-    strictRuleIds: true # 启动时严格校验规则名称
-    rules:
-      tool-call-name:
-        enabled: true
-      orphan-tool-result:
-        enabled: true
-      tool-call-arguments:
-        enabled: false
-      empty-assistant-message:
-        enabled: false
+    mode: fail-safe # off | check | heal | fail-safe（默认）
+    onFindings: log # silent | log（默认）| throw
+    rules: { tool-call-order: { enabled: false } } # 每条规则均可单独开关
 ```
 
-- **`fail-safe`（推荐）**：平时 0 干扰，仅在遇到 400 报错时自动介入修复并重试。
-- **`heal`**：每次请求发送前主动扫描并剔除畸变块。
-- **`check`**：仅在控制台与日志中记录发现的坏块，不修改请求内容。
-- **`off`**：完全停用。
+`fail-safe` 原样转发每个请求，只在请求被拒绝后修复；`heal` 在每次外发请求前完成清洗；`check` 主动检查并报告发现的问题，请求本身原样转发——此模式不做自动修复、不重试，但显式执行 `/heal` 仍会写入内存修复；`off` 不安装接缝补丁、不自动运行任何逻辑，但仍可用 `/heal` 手工修复。`onFindings` 决定主动检查发现问题时怎么做：`silent`、`log` 或 `throw`（适合 CI）。`strictRuleIds`（默认开启）会在启动时拒绝拼错的规则 id，而不是静默关闭一项保护。
+
+`/heal` 检查当前会话并在内存中修复发现的问题。它是显式指令而非策略，因此在所有模式下都会执行，包括 `check` 与 `off`；修复写入内存投影，下一个请求已是干净的，该命令不会改变运行模式；`/heal auto on` 恢复启动时的模式——`fail-safe` 或 `heal`（若启动时 `mode: off`，没有可启用的补丁，命令会拒绝）；`/heal auto off` 关闭自动恢复；`/heal status` 显示当前模式与生效的规则 id；`/heal doctor` 报告接缝、`agent/request-error` 钩子与会话投影是 `OK` 还是 `MISSING`（调用未携带会话时显示 `—`）；`/heal help` 列出全部命令。命令输出为中英双语、一行一条事实：宿主的命令调用不携带 locale。在 Web 端，客户端 bundle 会在插件页注册一张 Heal 设置卡片：运行模式与两个修复开关，它们分别是 `tool-call-name` 与 `orphan-tool-result` 规则的别名。保存后即刻作用于运行中的插件、无需重启，只有以 `mode: off` 启动的宿主没有可启用的补丁。
 
 ---
 
-## 安装方式
+<a id="understand-the-implementation"></a>
 
-### 添加至 DSH Profile
+## 理解实现
 
-编辑你的 Profile `package.json`（如 `~/.dsh/profiles/web/package.json`）：
+<details>
+<summary>实现细节 — 点击展开</summary>
 
-```json
-{
-  "dependencies": {
-    "dsh-healer": "link:/path/to/dsh-healer"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": ["dsh-healer"]
-    }
-  }
-}
-```
+三层按介入的早晚排序。**病因：** 给 `BlockAssembler.prototype.assembled` 打补丁，丢弃从未收到名称的工具调用块，而不是发出 `name: ""` —— 被伪造的块才是污染会话的根源，而不存在的块永远不需要修复。**症状：** `agent/pre-step` 在每一步请求生成之前运行 `repairSessionSurface`；`dsh-agent-loop` 从 `session.deriveMessages()` 生成请求，而它会应用投影，因此请求天然有效。**删除兜底：** `LlmRuntime` 原型上的 `streamWithRegistration`，即运行时生成线上请求体之前的最后一站，只在修复需要删除整条消息时改写请求 —— 投影映射可以替换消息内容，却无法删除消息。无需修复时，同一对象被原样转发，服务商返回的流按原对象交回，不包装、不缓冲、不重放。请求被改写时会重新打上 harness 的 `markAgentLoopRequest` 标记，因为该标记按对象身份识别。
 
-或在 `cordis.patch.yml` 中引入：
+恢复有两条路径。主动路径在 `heal` 与 `check` 模式下把消息列表交给规则流水线。反应路径在 `fail-safe` 与 `heal` 模式下监听 harness 的 `agent/request-error` 瀑布：先确认失败是可恢复的无效请求拒绝，再修复会话中模型可见的消息，用 harness 自身的 `deriveEventMessage` 把每条被修复的消息映射回表面序列，并把内容级修复写入 `surfaceManager._state.projectedMessages`。只有投影真正落地时才返回 `{ kind: 'retry' }`；没有可投影的修复时，不会重发一个字节完全相同的请求。
 
-```yaml
-- insert:
-    - id: dsh-healer
-      name: dsh-healer
-      config:
-        mode: fail-safe
-```
+规则流水线先执行内容规则，再执行消息规则。默认开启：`tool-call-name`（丢弃名称缺失或为空的调用）、`tool-call-order`（把回合内的工具调用移到末尾的连续区段，位于文本与推理之后，保留全部内容块）、`orphan-tool-call`（丢弃下一条消息中没有结果应答的调用，仍停在历史末尾的调用除外）、`orphan-tool-result`（丢弃工具调用已被移除的 `role: "tool"` 结果）。默认关闭：`tool-call-arguments`（把无法解析为 JSON 对象的参数规范为 `{}`）、`empty-assistant-message`（丢弃内容块被清空的 assistant 消息）。磁盘上的会话日志始终不被改写，因此事件序列号与界面投影缓存保持一致。两种被修复的形状都来自真实故障：一是组装器凭空拼出的空名称调用（拒绝信息为 `Field required: messages.N.content.M.tool_use.name`），二是交错的回合（拒绝信息为 `tool_use ids were found without tool_result blocks immediately after`）。线上请求的重建过程与日志扫描结果见 [DECISIONS.md](DECISIONS.md) 与 [TESTPLAN.md](TESTPLAN.md)。
+
+</details>
 
 ---
 
-## 开发与质量验证
+<a id="further-exploration"></a>
 
-Heal 无任何外部运行时依赖，Node ≥24 原生直接执行 TypeScript 源码，测试与开发脚本
-都不需要构建。只有对外入口需要打包，因为 harness 通过 `package.json` 加载它。
+## 进一步探索
 
-整个工具链统一由 [Vite+](https://viteplus.dev) 提供：
-
-```sh
-vp check                     # 格式化 + 检查
-vp fmt                       # 仅格式化
-vp lint                      # 仅检查
-vp test                      # 测试套件 (Vitest)
-vp test --coverage           # 覆盖率
-vp test <pattern>            # 指定文件或名称
-
-vp run ci                    # 质量门禁：全部类型检查 + 测试用例 + 上游验证
-vp run test:mutation         # 突变测试门禁 (46/46 个变异体必须全部捕获)
-vp run test:upstream         # 在沙箱中验证针对上游 BlockAssembler 的根因修复
-vp run typecheck:src         # 源码严格类型检查
-vp run typecheck             # 严格类型检查：src/ + test/
-vp run typecheck:scripts     # 严格类型检查：scripts/、upstream/、vite.config.ts
-vp run build                 # 用 `vp pack` 打包 lib/index.js 并校验两个产物
-vp run audit:session <f>     # 离线端到端审计真实的 session.v4.jsonl.zstd 日志
-```
-
-测试从 `vite-plus/test` 导入 Vitest，因此类型来自工具链本身，而不是另一份独立
-版本的 Vitest。Git 钩子会对暂存文件执行格式化与检查。
-
-### 发布
-
-发布由 [release-please](https://github.com/googleapis/release-please) 驱动：它读取
-`main` 上的 Conventional Commit 主题（`feat:`、`fix:` …），持续维护一个包含下一
-版本号与更新日志的升级 PR；合并该 PR 即创建标签与 GitHub Release，进而触发
-[`.github/workflows/release.yml`](.github/workflows/release.yml)。发布流程先核对
-标签与 `package.json` 是否一致，再跑完整门禁与突变测试，最后通过 npm
-[可信发布](https://docs.npmjs.com/trusted-publishers)（OIDC）发布，因此不存在
-需要轮换或可能泄漏的 `NPM_TOKEN`。
-
-有两项配置位于仓库之外，各只需设置一次：
-
-1. **`RELEASE_PLEASE_TOKEN`** —— 细粒度 PAT，仅授予本仓库 Contents 与 Pull
-   requests 的读写权限，配置在 _Settings → Secrets and variables → Actions_。
-   用内置 `GITHUB_TOKEN` 创建的标签不会触发下游工作流，没有该 PAT 时发布看起来
-   已切出、却永远不会上线。在密钥就绪之前，`release-please` 任务会跳过并给出命名
-   该密钥的警告，而不是让每次推送都失败。
-
-2. **可信发布者** —— [npmjs.com](https://www.npmjs.com/package/dsh-healer/access)
-   → Trusted Publisher → GitHub Actions：
-
-   | 字段                 | 取值                   |
-   | -------------------- | ---------------------- |
-   | Organization or user | `viztor`               |
-   | Repository           | `dsh-healer`           |
-   | Workflow filename    | `release.yml`          |
-   | Allowed actions      | **勾选 `npm publish`** |
-
-   最后一行最容易漏掉：2026-09-03 之后创建的可信发布者默认只允许
-   `npm stage publish`，那会把每次发布变成等待人工批准的暂存发布，而不是直接发布。
-
-本地执行 `npm publish --otp=…` 仍是应急路径 —— 首个 0.1.0 版本在流水线建立之前
-就是这样发布的。provenance（来源证明）自动生成：仓库现已公开，发布通过公开工作流
-的 OIDC 完成。
-
-### 质量门禁指标
-
-- **测试通过率**：完整测试套件由 CI 在每次推送时执行。
-- **突变测试覆盖**：**100%（46/46 个变异体全部被测试击杀）**，覆盖所有规则、核心调度与切面缝隙。
-- **类型检查覆盖**：`src/`、`test/`、`scripts/`、`upstream/` 均以严格模式检查。
-- **绝对路径安全**：内置路径安全扫描器，确保代码与测试中不泄漏任何本地开发者机器绝对路径。
-- **上游修复经过沙箱验证**：针对 `BlockAssembler.assemble` 的根因修复通过独立沙箱验证。
-
-测试用例总数刻意不在文档中写死：它随每次新增用例而变化，而没有任何校验的数字
-会静默过期。突变体数量则写死，因为 `test/spec-conformance.test.ts` 会从门禁中
-读回该数字，文档不一致时会直接失败。
+- [HOW-IT-WORKS.md](HOW-IT-WORKS.md)——逐条谓词说明机制。
+- [DECISIONS.md](DECISIONS.md)——证据、备选方案与决策记录。
+- [SPEC.md](SPEC.md)——最初的问题陈述及其审校修正。
+- [SPEC-DURABLE-REPAIR.md](SPEC-DURABLE-REPAIR.md)——为什么修复无法在重新加载后保留，以及让它持久化的几种方案。
+- [TESTPLAN.md](TESTPLAN.md)——覆盖率审计与证据的边界。
+- [WORKFLOW.md](WORKFLOW.md)——实施计划与节点门禁。
+- [upstream/REPORT.md](upstream/REPORT.md)——`@deepseek-ai/dsh-llm` 中的根因与建议修复。
 
 ---
 
-## 上游根因修复说明
+<a id="model-experience"></a>
 
-Heal 修复的是已经损坏的会话。最根本的修复应当提交至上游 `@deepseek-ai/dsh-llm`：
+## 模型体验
 
-- [`upstream/REPORT.md`](upstream/REPORT.md) —— 根因分析。
-- [`upstream/assembler-fix.ts`](upstream/assembler-fix.ts) —— 精确补丁，由
-  `pnpm run test:upstream` 直接消费，确保补丁不会与验证过的内容发生偏移。
+无，本包不添加系统提示、工具或任何属于自己的模型可见文本；它只删除或重排请求中已有的内容块。
 
-该补丁让 `BlockAssembler.assemble()` 强制执行流记录器早已执行的约束——
-工具调用必须携带非空名称——而不是凭空拼装一个无名称的调用块。让该步骤明确
-失败，远好于写入一个会比它活得更久的坏块。
+#### KV Cache 影响
+
+一次修复只改变被修复的那条消息及其之后的位置；它之前的每条消息都逐字节相同，因此按前缀缓存的服务商仍能复用该前缀。修复写入投影后，后续请求都以修好的历史为基础，前缀从此保持稳定。`fail-safe` 先发送原始请求，因此健康的会话不会为变化的前缀付出代价；`check` 则原样转发请求。缓存是否可用、何时淘汰由服务商决定。
+
+## 已知限制与暂缓工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **整条消息的删除无法投影。** 投影存储可以替换节点的消息，但不能删除节点，因此丢弃孤立工具结果只会被报告而不会生效；当这一轮没有其他可投影的修复时，反应路径不会重发一个字节完全相同的请求。块级修复可以投影，整条消息的删除不能。
+- **没有事件总线就没有反应式恢复。** 宿主上下文不提供 `on()` 时不会注册 `agent/request-error` 监听；插件会记录警告，此时只有 `heal` 或 `/heal` 能修复历史。
+- **标记桥接对副本敏感。** 若安装了两份 `@deepseek-ai/dsh-llm`，`heal` 模式下被改写的请求可能丢失 agent-loop 标记；插件会警告而不是拒绝加载，反应式恢复与 `/heal` 不受影响。
+- **会话表面修复依赖宿主内部结构。** 反应路径需要 `surfaceManager._state.projectedMessages` 和可遍历的表面；缺少任一项时不写入投影，也不重试。
+- **修复只在进程存活期间有效。** 它写入已加载会话的投影存储，而不是日志。重新打开会话会重建记录，缺陷会再次出现、并在下一次被拒时再次修复——插件修复的是每一次发作，而不是文件。
+- **设置卡片显示的是开关值，而非生效的规则。** 通过 `rules.<id>.enabled: false` 关闭某条规则时插件会照做，但卡片上的开关读的仍是旧布尔值、会显示为开启。行为正确，显示不正确。
+
+---
+
+<a id="dev-note"></a>
+
+### 开发备注
+
+<details>
+<summary>维护者上下文 — 点击展开</summary>
+
+本包没有运行时依赖，Node ≥24 可直接执行 TypeScript 源码；只有对外入口需要打包，因为 DSH 通过 `package.json` 加载它。设置卡片是例外：`lib/client.js` 为手写并原样发布，`src/client.ts` 镜像其数据，`test/client.test.ts` 会加载实际发布的 bundle 并校验两者一致。发布由 release-please 与 npm 可信发布完成，配置位于 `.github/workflows/`；提交遵循 Conventional Commits，由 `commit-msg` 钩子上的 commitlint 校验。
+
+- `./node_modules/.bin/vp run ci`——`vp check`、三项类型检查、测试套件与上游沙箱校验。
+- `./node_modules/.bin/vp run test:upstream`——运行 `scripts/verify-upstream-fix.ts`，确保记录在案的上游修复不偏离已验证的内容。
+- `./node_modules/.bin/vp run test:mutation`——突变测试门禁；必须捕获 54/54 个变异体。
+- `./node_modules/.bin/vp test`——只跑测试套件。`vp` 不在 `PATH` 上，请使用仓库内的二进制。
+
+</details>
 
 ---
 
 ## 开源协议
 
-MIT © 2026 Leo（[viztor](https://github.com/viztor)）—— 详见 [LICENSE](LICENSE)。
+MIT，详见 [LICENSE](LICENSE)。

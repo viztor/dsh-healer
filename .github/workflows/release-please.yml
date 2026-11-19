@@ -40,7 +40,7 @@ jobs:
       # running on the default token would produce a tag that never publishes —
       # a release that looks cut and is not. `RELEASE_PLEASE_TOKEN` is a
       # fine-grained PAT with Contents and Pull requests read/write on this
-      # repository only. The one-time setup is in the README, under Releasing.
+      # repository only. The one-time setup is documented in `.github/workflows/release.yml`.
       #
       # Until that secret exists this job would fail on every push with "Input
       # required and not supplied: token". That is the action's own message and
@@ -64,4 +64,4 @@ jobs:
       - name: Say why nothing was released
         if: env.RELEASE_PLEASE_TOKEN == ''
         run: |
-          echo "::warning title=release-please is not running::Set the RELEASE_PLEASE_TOKEN repository secret — without it, tags made with the built-in GITHUB_TOKEN do not trigger the publish workflow, so a release looks cut and never ships. See the README, under Releasing."
+          echo "::warning title=release-please is not running::Set the RELEASE_PLEASE_TOKEN repository secret — without it, tags made with the built-in GITHUB_TOKEN do not trigger the publish workflow, so a release looks cut and never ships. See `.github/workflows/release.yml`."

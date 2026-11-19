@@ -112,6 +112,11 @@ describe('auditInvariants · agreement with the rules', () => {
     ['clean', [assistant([call('c1', 'bash')]), tool('c1')]],
     ['empty name', [assistant([call('c1', '')]), tool('c1')]],
     ['stranded', [assistant([call('c1', 'bash')]), tool('c2')]],
+    ['unanswered', [assistant([call('c1', 'bash')]), { role: 'user', content: [] }]],
+    [
+      'interleaved',
+      [assistant([call('c1', 'bash'), { type: 'text', text: 'x' }, call('c2', 'bash')])],
+    ],
     ['the real cascade', [assistant([call('call-3', '')]), tool('call-3')]],
     ['no tool calls at all', [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]],
   ];
@@ -126,6 +131,16 @@ describe('auditInvariants · agreement with the rules', () => {
         invariants.emptyNames,
         byRule('tool-call-name'),
         'tool-call-name and emptyNames must count the same thing',
+      );
+      assert.equal(
+        invariants.unansweredCalls,
+        byRule('orphan-tool-call'),
+        'orphan-tool-call and unansweredCalls must count the same thing',
+      );
+      assert.equal(
+        invariants.interleavedMessages,
+        byRule('tool-call-order'),
+        'tool-call-order and interleavedMessages must count the same thing',
       );
       assert.equal(
         invariants.strandedResults,
@@ -144,6 +159,77 @@ describe('auditInvariants · agreement with the rules', () => {
     assert.equal(before.strandedResults, 0, 'nothing is stranded until the call is removed');
 
     const after = auditInvariants(healer.heal(messages).messages);
-    assert.deepEqual(after, { emptyNames: 0, malformedCalls: 0, strandedResults: 0 });
+    assert.deepEqual(after, {
+      emptyNames: 0,
+      malformedCalls: 0,
+      unansweredCalls: 0,
+      interleavedMessages: 0,
+      strandedResults: 0,
+    });
+  });
+});
+
+describe('auditInvariants · unanswered calls', () => {
+  it('counts a call the next message never answers', () => {
+    const messages = [assistant([call('c1', 'bash')]), { role: 'user', content: [] }];
+    assert.equal(auditInvariants(messages).unansweredCalls, 1);
+  });
+
+  it('does not count an answered call', () => {
+    assert.equal(auditInvariants([assistant([call('c1', 'bash')]), tool('c1')]).unansweredCalls, 0);
+  });
+
+  it('does not count a call whose run reaches the transcript boundary', () => {
+    // The tail guard, shared with the rule: a live dispatch is not a defect.
+    assert.equal(auditInvariants([assistant([call('c1', 'bash')])]).unansweredCalls, 0);
+    assert.equal(
+      auditInvariants([assistant([call('c1', 'bash'), call('c2', 'bash')]), tool('c1')])
+        .unansweredCalls,
+      0,
+    );
+  });
+
+  it('counts only the unanswered call of a partially answered run', () => {
+    const messages = [
+      assistant([call('c1', 'bash'), call('c2', 'bash')]),
+      tool('c1'),
+      { role: 'user', content: [] },
+    ];
+    assert.equal(auditInvariants(messages).unansweredCalls, 1);
+  });
+});
+
+describe('auditInvariants · interleaved assistant content', () => {
+  it('counts a turn with text between its calls', () => {
+    const messages = [
+      assistant([
+        { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+        { type: 'text', text: 'between' },
+        { type: 'tool-call', id: 'c2', name: 'bash', arguments: '{}' },
+      ]),
+    ];
+    assert.equal(auditInvariants(messages).interleavedMessages, 1);
+  });
+
+  it('counts a call with trailing text', () => {
+    assert.equal(
+      auditInvariants([assistant([call('c1', 'bash'), { type: 'text', text: 'after' }])])
+        .interleavedMessages,
+      1,
+    );
+  });
+
+  it('does not count text before the calls', () => {
+    const messages = [
+      assistant([{ type: 'text', text: 'running' }, call('c1', 'bash'), call('c2', 'bash')]),
+    ];
+    assert.equal(auditInvariants(messages).interleavedMessages, 0);
+  });
+
+  it('breaks a run with no tool calls into zero', () => {
+    assert.equal(
+      auditInvariants([assistant([{ type: 'text', text: 'x' }])]).interleavedMessages,
+      0,
+    );
   });
 });

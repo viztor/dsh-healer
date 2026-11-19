@@ -29,7 +29,35 @@ import type { MessageLike } from './types.ts';
 /** The shape of one request as it reaches the seam. */
 export interface StreamOptions {
   readonly messages: readonly MessageLike[];
+  /**
+   * The auxiliary-call tag, when the caller is not the agent loop.
+   *
+   * `dsh-experimental-auto-review` sets `purpose: 'auto-review'`, and the other
+   * auxiliary callers (session titles, compaction) set their own. The agent loop
+   * sets none — it marks the request object instead.
+   */
+  readonly purpose?: unknown;
   readonly [key: string]: unknown;
+}
+
+/**
+ * Whether this request is an auxiliary call rather than the agent loop's.
+ *
+ * The seam is host-wide: `streamWithRegistration` is the one method every
+ * `llm.stream()` caller goes through, so the patch sees the auto-review
+ * reviewer's request, the session-title request, and the compaction request as
+ * well as the agent loop's. Those callers build their own message lists and
+ * parse their own output, and the healer has no business rewriting them — the
+ * auto-review reviewer, in particular, must receive exactly the request it
+ * built or its JSON decision protocol breaks.
+ *
+ * A non-empty `purpose` is the harness's own signal for "this is not the agent
+ * loop". The agent loop's request carries no `purpose`; it is identified by the
+ * identity-keyed marker instead.
+ */
+export function isAuxiliaryRequest(options: StreamOptions): boolean {
+  const purpose = options.purpose;
+  return typeof purpose === 'string' && purpose.length > 0;
 }
 
 /** The method being wrapped. `prepared` is opaque to this module. */
@@ -129,6 +157,15 @@ export function wrapStreamWithRegistration(
     options: StreamOptions,
     prepared?: unknown,
   ): unknown {
+    // Auxiliary calls are never healed, in any mode. The seam is host-wide, so
+    // without this guard the healer would run its rules over the auto-review
+    // reviewer's request, the session-title request, and the compaction request.
+    // Those callers own their message lists and their output protocol; a rewrite
+    // there is at best a no-op and at worst a broken review.
+    if (isAuxiliaryRequest(options)) {
+      return original.call(this, options, prepared);
+    }
+
     const currentMode = getMode();
 
     if (currentMode === 'check') {

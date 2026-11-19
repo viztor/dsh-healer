@@ -12,14 +12,27 @@ and is not verified, see [`TESTPLAN.md`](TESTPLAN.md).
 
 ## 1. The one-sentence version
 
-A host plugin patches one method on the `LlmRuntime` prototype so that, on every
-outbound model request, a rule pipeline is given the message list and may remove
-blocks a provider would reject — returning a new list only when it actually
-removed something.
+A host plugin keeps the model-visible history valid in three layers: it stops
+`BlockAssembler` fabricating an unnamed tool call (the cause), it repairs the
+session's message projection before each step's request is derived (the
+symptom), and it keeps a narrow outbound seam patch for the one repair the
+projection cannot express — a whole-message drop.
 
 ---
 
 ## 2. Where it hooks, and why there
+
+### 2.0 The three layers
+
+| Layer             | Hook                                          | Job                                                                                    | Why there                                                                                                                                                                                                          |
+| ----------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Cause**         | `BlockAssembler.prototype.assembled`          | Drop a tool-call block whose `name` was never streamed, instead of emitting `name: ""` | The assembler is where the malformed block is _fabricated_. A block that never exists never poisons a session, and the cascade that follows it (a stranded tool result needing a whole-message drop) never starts. |
+| **Symptom**       | `agent/pre-step` → `repairSessionSurface`     | Repair the session's message projection before the request is derived                  | `dsh-agent-loop` builds the request from `session.deriveMessages()`, which applies the projection. Repairing the projection makes the request valid **by construction**.                                           |
+| **Drop fallback** | `LlmRuntime.prototype.streamWithRegistration` | Rewrite the outbound request when a repair needs a whole-message drop                  | The projection map is `ReadonlyMap<SessionSeq, Message>` — it can replace a message's content but cannot remove one. A stranded tool result is the one repair that needs removal, so it needs the seam.            |
+
+The layers are ordered by how early they act. The assembler prevents; the
+projection repairs; the seam is the last resort. Each is independently
+disposable, and `/heal doctor` reports all three.
 
 ### 2.1 The seam
 
@@ -39,7 +52,22 @@ agent-loop  llm.stream(request)              ─┐
 ```
 
 It is the **last point before the wire payload exists**, and the only point where
-`options` can be replaced.
+`options` can be replaced. It is now the _drop fallback_, not the primary path:
+the projection hook repairs content defects before the request is derived, so the
+seam only runs when a repair needs a whole-message drop.
+
+### 2.1a Why the seam is not the primary path
+
+The seam is host-wide: `streamWithRegistration` is the one method every
+`llm.stream()` caller goes through, so the patch also sees the auto-review
+reviewer's request, the session-title request, and the compaction request. Those
+callers build their own message lists and parse their own output — the reviewer,
+in particular, must receive exactly the request it built or its JSON decision
+protocol breaks.
+
+The projection hook has no such blast radius: it is per-session, it runs before
+the request exists, and it cannot touch an auxiliary call. That is why it is the
+primary path and the seam is the fallback.
 
 ### 2.2 Why the obvious alternatives do not work
 
@@ -81,13 +109,34 @@ Five properties, each load-bearing:
    `async`, no `await`, no iteration. First-token latency is unchanged by
    construction.
 
-### 2.4 The seam is proactive only; recovery is reactive
+### 2.4 Recovery: proactive projection, reactive fallback
 
-The patch above runs on the way **out**. It cannot be the whole story, because a
+The seam above runs on the way **out**. It cannot be the whole story, because a
 history that is already poisoned will be rejected by the provider no matter how
 carefully the request is assembled — and the patch sees a request, not a session.
 
-Recovery therefore lives on a second, independent path in `index.ts`:
+Recovery therefore lives on two independent paths in `index.ts`.
+
+**Proactive (`mode: heal`).** `agent/pre-step` runs before every step's request
+is derived, and `dsh-agent-loop` builds that request from
+`session.deriveMessages()` — which applies the session's message projection
+(`dsh-session`'s `deriveEventMessage` returns the projected message when one
+exists). Repairing the projection there makes the request valid by construction:
+
+```
+agent/pre-step
+  └─ dsh-healer's listener
+      ├─ repairSessionSurface(agent.session)
+      │    ├─ derive the session's model-visible messages
+      │    ├─ heal them
+      │    ├─ align the healed list through `applied` (never by index)
+      │    └─ project each **content** repair into
+      │       session.surfaceManager._state.projectedMessages
+      └─ return next() — the loop then derives the request from the repaired projection
+```
+
+**Reactive (`mode: fail-safe`).** The provider rejects the request, and the loop
+dispatches a waterfall:
 
 ```
 provider rejects the request
@@ -95,21 +144,39 @@ provider rejects the request
       └─ dsh-healer's listener
           ├─ is the failure a recoverable invalid-request rejection?
           ├─ repairSessionSurface(agent.session)
-          │    ├─ derive the session's model-visible messages
-          │    ├─ heal them
-          │    └─ project each changed message into
-          │       session.surfaceManager._state.projectedMessages
-          └─ return { kind: "retry" }
+          └─ return { kind: "retry" } only if a projection landed
               └─ agent-loop re-derives the request and retries
 ```
 
-Two consequences are load-bearing:
+Four consequences are load-bearing:
 
 - **The repair is durable for the session, not just the request.** The projection
   is what `deriveMessages()` folds, so every later request — including auxiliary
   calls such as compaction and titling — sees clean history. The append-only log
   on disk is never rewritten, so sequence numbers and the GUI projection cache
-  stay consistent.
+  stay consistent. All three provider-fatal repair shapes are content
+  replacements, so all three project: the interleaved turn (a reorder), the
+  empty-name call and the unanswered call.
+- **Neither the healed list nor the message list is positionally aligned with
+  the surface.** Two independent gaps cause that. A rule that drops a whole
+  message shortens the healed list while the surface keeps a node per original
+  message; and `deriveMessages()` drops any surface node that projects to nothing
+  — a max-tokens step appends an empty `assistant/message` that does exactly
+  that — so `messages[i]` is not `nodes[i]` even before healing. Zipping by index
+  therefore writes a repair onto the wrong sequence: at best it duplicates later
+  content, at worst it makes an invisible empty node visible while leaving the
+  defect in place. The alignment is taken from the harness's own
+  `deriveEventMessage`, and the healed list is aligned through `applied`; when
+  neither yields an exact mapping, nothing is written.
+- **A whole-message drop cannot be projected at all, so it is reported, not
+  retried.** `projectedMessages` is a `Map<seq, message>` consulted by
+  `deriveEventMessage` as a _replacement_; it has no "this node produces nothing"
+  state, and a `tool/result` always derives a message. Removing a node needs a
+  surface replacement, which rewrites the durable log — explicitly out of scope
+  (§10 of `SPEC.md`). The hook therefore retries only when a projection actually
+  landed: a pass that changed nothing projectable would re-send a byte-identical
+  request and be rejected identically. The counts are reported by `/heal` and in
+  the hook's log lines, so a partial repair is never silent.
 - **The seam must not swallow the error.** An earlier revision did exactly that:
   it watched the chunk stream for a provider error, healed, and retried _inside_
   `streamWithRegistration`. The retry succeeded, so `dsh-agent-loop` never saw a
@@ -146,7 +213,8 @@ type DetectContext =
   | { phase: 'content'; messageIndex: number; blockIndex: number }
   | {
       phase: 'message';
-      index: number;
+      index: number; // original coordinate (what a finding reports)
+      listIndex?: number; // position in `messages`; differs once a message was dropped
       messages: readonly MessageLike[];
       survivingToolCallIds: ReadonlySet<string>;
     };
@@ -164,18 +232,30 @@ strictly worse than reporting nothing.
 
 ### 3.1 Two kinds, because the data shape differs
 
-| kind      | target          | context                                                       |
-| --------- | --------------- | ------------------------------------------------------------- |
-| `content` | **one block**   | `{ phase: 'content', messageIndex, blockIndex }`              |
-| `message` | **one message** | `{ phase: 'message', index, messages, survivingToolCallIds }` |
+| kind      | target          | context                                                                  |
+| --------- | --------------- | ------------------------------------------------------------------------ |
+| `content` | **one block**   | `{ phase: 'content', messageIndex, blockIndex }`                         |
+| `message` | **one message** | `{ phase: 'message', index, listIndex, messages, survivingToolCallIds }` |
+
+`index` stays the original coordinate — the engine overwrites
+`Finding.messageIndex` with it, and the surface alignment depends on it.
+`listIndex` is the position of the message in the list the rule is handed; the two
+differ once an earlier message rule dropped anything, so a rule that reads its
+neighbours must use `listIndex`. The engine always supplies it; a test double may
+omit it, in which case the two coincide.
 
 A message rule reads `.content` and `.toolCallId` from the message it is handed,
 and the list and ids from the context. The earlier shape put everything in one
-per-message wrapper; §4.7 records what that cost and why it went.
+per-message wrapper; §4.7 records what that cost and why it went. The context's
+`survivingToolCallIds` is a **lazy getter**: the engine builds that set on first
+read, once per rule pass, and only `orphan-tool-result` reads it (§4.3, §4.7).
 
-Orphan detection _cannot_ be a per-block rule: answering "does this tool result
-still have a matching call?" requires the whole list. Forcing it into a per-block
+Orphan detection _cannot_ be a per-block rule: answering either question — does
+this tool result still have a matching call, and does this tool call have a result
+in the next message? — requires the whole list. Forcing it into a per-block
 signature would mean either a hack or a rule that silently does nothing.
+`tool-call-order` is a message rule for the same reason of shape, though it needs
+only the message it is handed.
 
 ### 3.2 Role scoping
 
@@ -258,19 +338,53 @@ For each message, **in list order**:
 
 For each message rule, **in registration order**:
 
-1. `surviving` = all views not yet dropped, in original order.
-2. `survivingToolCallIds` = ids collected from **assistant** views, from blocks
-   with `type === 'tool-call'` whose `id` is a non-empty string.
-3. Record a role skip for every surviving view outside the rule's `roles`.
-4. For each surviving view **in scope**, in order:
-   - Hand the rule a `MessageDetectInput` carrying the post-content-phase
-     `content` and the whole surviving list.
+1. The list is the post-content-phase list with every earlier message rule's drops
+   **and replacements** applied. A replacement is materialised for later rules; a
+   replacement value that is not a message is ignored, so a later rule sees the
+   original rather than crashing on `.role` (the contract types the value as
+   `unknown`).
+2. `surviving` = all views not yet dropped, in original order.
+3. `survivingToolCallIds` — a **lazy getter** over the surviving list: the set of
+   ids carried by **assistant** `tool-call` blocks with a non-empty string id,
+   computed on first read and cached until the next rule's list. One set per rule
+   pass, and none for a rule that never asks; only `orphan-tool-result` reads it.
+4. Record a role skip for every surviving view outside the rule's `roles`.
+5. For each surviving view **in scope**, in order:
+   - Hand the rule the message and a context carrying the post-content-phase
+     list: `index` is the original coordinate, `listIndex` the position in
+     `surviving`.
    - For each finding: in repair mode, call `repair(finding)`:
      - `keep` → nothing.
      - `replace` → record a **whole-message replacement** for that index.
      - `drop` → mark the index dropped.
    - A later message rule sees the reduced list, because `surviving` is
      recomputed per rule.
+
+**Why replacements are materialised.** This is what makes the repair cascade land
+in one pass. In the shipped set `tool-call-order` runs first: it replaces a turn
+with the same blocks reordered, and the orphan rules then judge the normalised
+turn. `orphan-tool-call` replaces an assistant message with its unanswered call
+blocks removed; a result that answered nothing is then genuinely stranded, and
+`orphan-tool-result` — the next rule — must see that, not the pre-replacement
+message. Seeing only drops would leave the stranded result in the healed list: a
+provider-invalid history on the first pass, and `heal(heal(x)) ≠ heal(x)` because a
+second pass would remove it. The list copy costs nothing on the clean path: it is
+built only when a replacement was recorded, which is the defect path.
+
+**Why `listIndex` exists.** The engine iterates the full list and skips dropped
+positions, so every message keeps its original index; that is what a finding
+reports and what the surface alignment uses. Once a message was dropped, however,
+the original index is no longer a position in the list the rule is shown. A
+neighbour-reading rule (both orphan rules) that used `index` would look at the
+wrong message — or miss the tail guard — so the context carries the position in
+`surviving` separately.
+
+**Why the id set is lazy.** It is a derived index only one shipped rule reads, and
+a clean pass must not pay an allocation per message rule. The first version rebuilt
+it eagerly for every rule; once a third message rule became enabled, that per-rule
+set pushed the clean pass past the zero-copy gate (`test/scale.test.ts:284-303`).
+The context field is now a getter: one set per pass on first read, none when nobody
+asks. Building it eagerly again is a mutant the gate catches (§4.7).
 
 > A message rule that is not `keep` must not be read as a drop. Treating every
 > non-`keep` decision as a drop would silently discard a message the rule asked to
@@ -315,7 +429,9 @@ re-trigger its own detection.
 
 `check()` and `heal()` return the **same findings** for the same input. `heal()`
 may additionally apply the orphan cascade, which detection cannot see: a result
-only becomes orphaned once the content phase removes its call.
+only becomes orphaned once an earlier rule removes its call — the content phase
+(`tool-call-name`), or an earlier message rule (`orphan-tool-call`), which is why
+the shipped order puts the call rule before the result rule.
 
 ### 4.7 Zero copy — what the engine does not allocate
 
@@ -328,6 +444,11 @@ a forced collection:
 | `check(clean)`       | ~0.9 KB  | 0.4         |
 | `heal(clean)`        | ~84 KB   | 36          |
 | engine with no rules | ~0.85 KB | 0.4         |
+
+These figures predate `tool-call-order` and the lazy id set: `tool-call-order` makes
+one scan and allocates no array unless it reports, and the id set is now built only
+when a rule reads it, so the shape of the result is unchanged — but the composite
+byte figures were not re-measured.
 
 Three decisions produce that:
 
@@ -345,9 +466,15 @@ Three decisions produce that:
    rule actually reports.
 
 The remaining ~84 KB is the **surviving-tool-call id set**. It is not a copy — it
-is an index the orphan rule needs to answer its question in one pass rather than
-a quadratic scan, and bisecting by rule set confirms it is the entire remaining
-cost. It is named here rather than left for someone to rediscover.
+is an index `orphan-tool-result` needs to answer its question in one pass rather
+than a quadratic scan, and bisecting by rule set confirms it is the entire
+remaining cost in that measurement. It is named here rather than left for someone
+to rediscover. It is built **lazily**: one set per rule pass on first read, and
+none when no rule asks. Eagerly rebuilding it per message rule is what pushed the
+clean pass past the zero-copy gate once a third message rule became enabled — that
+regression is a mutant the gate catches. The message-phase replacement copy (§4.3)
+is taken only when a rule applied a replacement — the defect path — and neither
+`tool-call-order` nor `orphan-tool-call` adds an index of its own.
 
 Two things the earlier version did that look harmless and were not:
 
@@ -362,33 +489,109 @@ Two things the earlier version did that look harmless and were not:
 
 ## 5. The shipped rules
 
-| id                        | kind    | roles       | default | `detect` reports when                                                                                                       | `repair`                                     |
-| ------------------------- | ------- | ----------- | ------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| `tool-call-name`          | content | `assistant` | **on**  | block type is `tool-call` or `tool_use`, and `name` is missing, non-string, or blank after `trim()`                         | drop                                         |
-| `tool-call-arguments`     | content | `assistant` | off     | block type is `tool-call` or `tool_use`, and `arguments` is not a string, or does not parse to a non-null, non-array object | replace with `{ ...block, arguments: '{}' }` |
-| `orphan-tool-result`      | message | `tool`      | **on**  | `toolCallId` is a non-empty string, `survivingToolCallIds` is a usable membership set, and it does **not** contain that id  | drop                                         |
-| `empty-assistant-message` | message | `assistant` | off     | `content` is an array and is empty                                                                                          | drop                                         |
+| id                        | kind    | roles       | default | `detect` reports when                                                                                                                                                                                     | `repair`                                                                                                        |
+| ------------------------- | ------- | ----------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `tool-call-name`          | content | `assistant` | **on**  | block type is `tool-call` or `tool_use`, and `name` is missing, non-string, or blank after `trim()`                                                                                                       | drop                                                                                                            |
+| `tool-call-arguments`     | content | `assistant` | off     | block type is `tool-call` or `tool_use`, and `arguments` is not a string, or does not parse to a non-null, non-array object                                                                               | replace with `{ ...block, arguments: '{}' }`                                                                    |
+| `tool-call-order`         | message | `assistant` | **on**  | a non-tool-call block (text, reasoning, anything) appears after a `tool-call`/`tool_use` block                                                                                                            | replace with `{ ...message, content }` reordered to non-call blocks then call blocks (stable, every block kept) |
+| `orphan-tool-call`        | message | `assistant` | **on**  | `content` carries a `tool-call`/`tool_use` block with a non-empty string `id`, and no `role:"tool"` message in the run immediately after answers that id — unless that run reaches the end of the history | replace with `{ ...message, content }` minus those call blocks (possibly `[]`)                                  |
+| `orphan-tool-result`      | message | `tool`      | **on**  | `toolCallId` is a non-empty string, `survivingToolCallIds` is a usable membership set, and it does **not** contain that id                                                                                | drop                                                                                                            |
+| `empty-assistant-message` | message | `assistant` | off     | `content` is an array and is empty                                                                                                                                                                        | drop                                                                                                            |
 
 `tool_use` is accepted alongside `tool-call` for forward compatibility, though the
-internal vocabulary only ever produces `tool-call`.
+internal vocabulary only ever produces `tool-call`. The engine's surviving-id index
+uses the same vocabulary: it accepts both tags, so a `tool_use`-tagged call counts
+as surviving exactly like a `tool-call` one (`src/engine.ts:103-114`).
 
-Two defaults are evidence-driven and deliberate:
+Four defaults are evidence-driven and deliberate:
 
+- **`tool-call-order` is on** because the reported 400's wire body was an
+  interleaved turn: `[thinking, tool_use, text, tool_use]` with both results paired
+  in the next message. The provider's wording blamed the pairing; the shape was the
+  defect (DECISIONS I). The repair is block-level, so the reactive projection can
+  express it.
 - **`tool-call-arguments` is off** because the adapter already normalises bad
   arguments to `{}` (`parseArguments`), and no observed provider error implicated
   `arguments`. Enabling it _normalises_ rather than drops, so it cannot cascade
   into deleting a real tool result.
+- **`orphan-tool-call` is on** although the v4-log sweep found no closed-history
+  instance: a genuinely absent result produces the same provider-fatal wording, the
+  rule is a cheap neighbour scan with a tail guard (§5.2), and the sibling class
+  must not become the next unrecoverable 400. It is **not** the reported incident's
+  repair.
 - **`orphan-tool-result` is on** because it is the cascade terminator. Removing a
-  call without removing its result strands a `role:"tool"` message and produces a
-  fresh rejection.
+  call — by `tool-call-name` or by `orphan-tool-call` — without removing its
+  result strands a `role:"tool"` message and produces a fresh rejection on
+  protocols that require every call to be answered.
 
-### 5.1 Why the cascade needs the phase split
+### 5.1 Why the cascade needs ordering, not just phases
 
-The real incident's fabricated call **was dispatched and answered**, so nothing
-was orphaned until `tool-call-name` removed the call. On the real 2 325-message
-history the healer applies **two** fixes, not one — the call, then its now-stranded
-result. That is the content-then-message ordering doing its job, and it is why the
-order is structural rather than configurable.
+The real empty-name incident's fabricated call **was dispatched and answered**, so
+nothing was orphaned until `tool-call-name` removed the call. On the real
+2 325-message history the healer applies **two** fixes, not one — the call, then its
+now-stranded result. That is the content-then-message ordering doing its job.
+
+The same cascade happens _within_ the message phase, which is why the engine
+materialises replacements (§4.3) and why the shipped order is `orphan-tool-call`
+before `orphan-tool-result`: a call the next message never answers is removed, and
+a result that answered it but sits outside the immediate window is then stranded
+and removed by the next rule — in the same pass. `tool-call-order` runs before both
+and is a reorder, not a drop, so it neither creates nor removes an orphan; it
+normalises the turn the orphan rules then judge. The order is structural rather
+than configurable for this reason; reordering it would still converge, but only on
+a second pass, which breaks the idempotence guarantee (§4.5).
+
+### 5.2 The tail guard
+
+Only `orphan-tool-call` has a tail guard; `tool-call-order` needs none (§5.3).
+
+`/heal` can be run at any moment, including while a tool is executing. A live
+transcript legitimately ends with an unanswered call then, and repairing it would
+discard work the user is waiting on. A pending call is always at the transcript
+boundary — the agent loop appends its result only when it completes — so the rule
+declines to judge any call run that reaches the end of the history. A genuine
+orphan is one the conversation has already moved past: at least one non-tool
+message follows the run. The whole run is skipped, not only its last call, so a
+partially answered run at the boundary is left alone.
+
+On the reactive path the guard is safe for a stronger reason: `dsh-agent-loop`
+builds a request only after the previous step's results are committed, so a
+rejected request cannot end inside a tool run
+(`src/rules/orphan-tool-call.ts:35-45`). The guard costs detection power only for
+a tail orphan, which either the conversation moves past — and a later `/heal`
+repairs — or the session never requests again.
+
+A call whose `id` is missing or empty is not this rule's defect either: it cannot
+be correlated, and another reader owns it (the audit's `malformedCalls`). The rule
+reports nothing rather than guessing.
+
+### 5.3 Why a reorder is the repair
+
+The interleaved turn is not malformed data: every block is real model output and the
+calls _are_ paired in the next message. Dropping the interleaved text would lose
+content the model itself produced, and inserting a result is impossible — there is
+nothing missing to insert. Moving the call blocks into one contiguous run at the end
+is the smallest change that makes the turn acceptable to a validator that walks
+blocks in order. Non-call blocks keep their relative order, call blocks keep theirs,
+and every field of the message survives (`src/rules/tool-call-order.ts:144-162`).
+The repair is a **content replacement**, so the reactive path projects it and
+retries — the same mechanism as the other two classes.
+
+The cost is replay metadata. Reordering invalidates the index alignment of
+`source.replayState.blocks`, a per-message native-signature envelope. Both shipped
+adapters degrade that one message to provider-neutral history instead of failing
+the request: `dsh-llm-deepseek`'s `validateReplay` rejects a block-type mismatch at
+the same index and `readReplay` swallows it as a degrade
+(`dsh-llm-deepseek/lib/index.js:1504-1534`); `dsh-llm-pi-ai`'s `toPiAssistant`
+falls back to `foreignAssistant` when the replay envelope fails validation
+(`dsh-llm-pi-ai/lib/index.js:242-253`). So the price is that message's native
+signatures — the incident's turn was cross-provider and already degraded — not a
+rejected request.
+
+No tail guard is needed: interleaved content is a property of a _settled_ message.
+The assembler persists an assistant message only once the stream finished, so an
+in-flight attempt is not part of derived history; there is no live shape in which a
+correct message momentarily looks interleaved.
 
 ---
 
@@ -405,6 +608,7 @@ model call
               │   ├─ CONTENT PHASE   per message → per block → per rule
               │   │     findings; decisions; fold; copy-on-write rebuild
               │   ├─ MESSAGE PHASE   per rule → per surviving view
+              │   │     earlier drops and replacements materialised
               │   │     findings; decisions; drop or replace
               │   └─ PROJECTION      only if something was applied
               ├─ if unchanged → original.call(this, options, prepared)
@@ -568,9 +772,16 @@ instead of the fixture they describe.
 
 **Does:**
 
-- Repair the **outbound request**, on every model call, for every provider.
-- Repair histories that are **already poisoned**, because it runs per request
-  rather than once at write time.
+- Prevent the **cause**: drop a tool call whose name was never streamed, at
+  assembly, so the poison is never written.
+- Repair the **session projection**, before each step's request is derived, so
+  the request is valid by construction.
+- Repair the **outbound request** as a drop fallback, when a repair needs a
+  whole-message removal the projection cannot express.
+- Repair histories that are **already poisoned**, because the projection hook
+  runs per step rather than once at write time.
+- Reorder an interleaved assistant turn, preserving every block, when its calls
+  are separated by text or reasoning.
 
 **Does not:**
 
@@ -578,11 +789,14 @@ instead of the fixture they describe.
 - Touch the response stream.
 - Retry anything. `INVALID_REQUEST` stays non-retryable by design: re-sending
   identical bytes cannot fix a malformed request.
-- Fix the **cause**. `BlockAssembler` fabricates the malformed block; this plugin
-  cleans up after it. The upstream fix is in
-  [`upstream/REPORT.md`](upstream/REPORT.md) and is deliberately _not_ applied at
-  runtime — that would be a second global patch changing what gets **recorded**,
-  a much larger claim than intercepting one request.
+- Fix the **cause**. `BlockAssembler` fabricates the empty-name block; this plugin
+  now patches `BlockAssembler.prototype.assembled` to drop such a block at
+  assembly, so the poison is never written (D-22). The upstream fix in
+  [`upstream/REPORT.md`](upstream/REPORT.md) remains the right long-term home —
+  the local patch is the narrowest way to stop the poison while it is
+  unavailable. The interleaved-turn 400 has no upstream patch: the recorded turn
+  is what the model emitted, and the provider's validator is what rejects its
+  shape.
 - Improve gateway error reporting.
 
 ---
@@ -595,6 +809,10 @@ instead of the fixture they describe.
 | Live service is a different `dsh-llm` copy | throw `SEAM_IDENTITY_MISMATCH` before installing                    | The patch would target an unused class.                                             |
 | Second install, different mode             | throw `MODE_CONFLICT`                                               | The new config could not take effect.                                               |
 | Config names an unknown rule id            | throw `ConfigError` before installing                               | A typo must not silently disable a protection.                                      |
+| `BlockAssembler` not exported              | warn, keep the seam patch                                           | The cause fix is unavailable; the symptom repair still works.                       |
+| Assembler patch throws                     | warn, keep the seam patch                                           | Same: a degraded layer must not take the others down.                               |
+| `agent/pre-step` carries no session        | skip the projection pass                                            | Nothing to repair; the seam still covers the request.                               |
+| Step is aborted                            | skip the projection pass                                            | A cancelled step must not mutate the session.                                       |
 | A rule throws                              | propagates                                                          | A half-repaired request is worse than a loud failure.                               |
 | A rule returns garbage                     | the engine overwrites coordinates; unknown shapes yield `undefined` | A rule must survive a vocabulary it was not written against.                        |
 | `options.messages` is not an array         | pass through untouched, consult no rule                             | The plugin must never be the thing that breaks a request.                           |
@@ -604,17 +822,24 @@ instead of the fixture they describe.
 
 ## 12. Verification map
 
-| Section                   | Exercised by                                                              |
-| ------------------------- | ------------------------------------------------------------------------- |
-| §2.3 patch properties     | `test/patch.test.ts`, `test/integration.test.ts`                          |
-| §3 rule contract          | `test/rules/*`, `test/engine.test.ts`                                     |
-| §4 engine algorithm       | `test/engine.test.ts`, `test/engine-replace.test.ts`, `test/fuzz.test.ts` |
-| §4.5 identity             | `test/engine.test.ts`, `test/scale.test.ts`                               |
-| §5 shipped rules          | `test/rules/*`, `test/replay.test.ts`, `test/cross-model.test.ts`         |
-| §5.1 cascade on real data | `scripts/audit-session.ts` over 2 real histories                          |
-| §6 full chain             | `test/chain.test.ts` (raw stream → assembler → healer → valid request)    |
-| §7 config and modes       | `test/config.test.ts`, `test/plugin.test.ts`                              |
-| §8 lifecycle              | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`     |
-| §8.4 resolution           | `test/resolve-harness.test.ts`                                            |
-| §11 failure modes         | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`       |
-| Every invariant above     | `scripts/mutate.ts` — 46 mutants, each must be caught                     |
+| Section                      | Exercised by                                                                               |
+| ---------------------------- | ------------------------------------------------------------------------------------------ |
+| §2.0 three layers            | `test/assembler.test.ts`, `test/integration.test.ts`, `test/reactive.test.ts`              |
+| §2.3 patch properties        | `test/patch.test.ts`, `test/integration.test.ts`                                           |
+| §3 rule contract             | `test/rules/*`, `test/engine.test.ts`                                                      |
+| §4 engine algorithm          | `test/engine.test.ts`, `test/engine-replace.test.ts`, `test/fuzz.test.ts`                  |
+| §4.3 message-rule cascade    | `test/engine-replace.test.ts`, `test/reactive.test.ts`                                     |
+| §4.5 identity                | `test/engine.test.ts`, `test/scale.test.ts`                                                |
+| §4.7 lazy id index           | `test/scale.test.ts` (the zero-copy gate)                                                  |
+| §5 shipped rules             | `test/rules/*`, `test/replay.test.ts`, `test/cross-model.test.ts`                          |
+| §5 `tool-call-order`         | `test/rules/tool-call-order.test.ts`, `test/replay.test.ts`, `test/engine-replace.test.ts` |
+| §5 `orphan-tool-call` window | `test/rules/orphan-tool-call.test.ts`, `test/session-invariants.test.ts`                   |
+| §5.1 cascade on real data    | `scripts/audit-session.ts` over the axisnomad session and 2 other real histories           |
+| §5.2 tail guard              | `test/rules/orphan-tool-call.test.ts`, `test/reactive.test.ts`, `test/command.test.ts`     |
+| §5.3 reorder semantics       | `test/rules/tool-call-order.test.ts`, `test/replay.test.ts`                                |
+| §6 full chain                | `test/chain.test.ts` (raw stream → assembler → healer → valid request)                     |
+| §7 config and modes          | `test/config.test.ts`, `test/plugin.test.ts`                                               |
+| §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
+| §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
+| §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
+| Every invariant above        | `scripts/mutate.ts` — 54 mutants, each must be caught                                      |

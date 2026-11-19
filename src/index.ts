@@ -11,15 +11,18 @@
 
 import { Config, ConfigError, healerOptions, resolveConfig } from './config.ts';
 import type { HealConfig, HealMode } from './config.ts';
-import { registerHealCommand, repairSessionSurface } from './command.ts';
+import { registerHealCommand, repairSessionSurface, projectionAvailable } from './command.ts';
 import type { CommandController, CommandsRegistryLike } from './command.ts';
-import { createHealer, unknownRuleIds } from './engine.ts';
+import { installAssemblerPatch } from './assembler.ts';
+import type { AssemblerPatchHandle, AssemblerTarget } from './assembler.ts';
+import { createHealer, enabledRuleIds, unknownRuleIds } from './engine.ts';
 import type { Healer } from './engine.ts';
-import { createMarkerPort } from './markers.ts';
-import { assertSeamIdentity, install, isRecoverableError } from './patch.ts';
+import { createMarkerPort, markerRuntimePrototype } from './markers.ts';
+import { PATCH_MARKER, assertSeamIdentity, install, isRecoverableError } from './patch.ts';
 import type { MarkerPort, PatchHandle, PatchTarget } from './patch.ts';
+import { loadLlmModule } from './resolve-harness.ts';
 import { DEFAULT_RULES } from './rules/index.ts';
-import type { HealableSession, MessageLike, Rule } from './types.ts';
+import type { HealableSession, HealerOptions, MessageLike, Rule, RuleConfig } from './types.ts';
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-healer';
@@ -69,6 +72,19 @@ interface RequestErrorPayload {
   readonly signal?: { readonly aborted?: boolean };
 }
 
+/**
+ * The `agent/pre-step` payload this plugin reads.
+ *
+ * `agentEvents` fuses `agent` into every agent-subject payload
+ * (`dsh-agent/lib/index.js`, `fused(payload)`), so the session is reachable here
+ * even though the loop's own fields are `messages`, `turn`, `step`, `signal` and
+ * `modelSelection`.
+ */
+interface PreStepPayload {
+  readonly agent?: { readonly session?: HealableSession };
+  readonly signal?: { readonly aborted?: boolean };
+}
+
 /** Everything `applyWith` needs, so it can be driven without the real harness. */
 export interface Deps {
   /** Marker port. Loaded from the harness when omitted. */
@@ -77,6 +93,23 @@ export interface Deps {
   readonly runtimePrototype?: PatchTarget;
   /** Diagnostics sink. Silent when omitted. */
   readonly logger?: LoggerLike;
+  /**
+   * A configuration `apply` already resolved.
+   *
+   * Supplied so the host entry point resolves settings once and every consumer —
+   * the seam, the hook, `/heal` — reads the same resolution instead of three
+   * independent ones that happen to agree today.
+   */
+  readonly config?: HealConfig;
+  /**
+   * A **mutable** holder for the rule options, read on every pass.
+   *
+   * `apply` keeps the reference and rewrites `rules` in place when the host
+   * reports a live settings change, so the seam and `/heal` pick up a new rule
+   * set without a restart. The engine reads `options.rules[id]` per pass rather
+   * than caching it, which is what makes the mutation observable.
+   */
+  readonly options?: HealerOptions;
 }
 
 /**
@@ -168,12 +201,13 @@ export async function applyWith(
   rules: readonly Rule[] = DEFAULT_RULES,
 ): Promise<PatchHandle> {
   const logger = deps.logger ?? silentLogger;
-  const config = resolveConfig(rawConfig);
+  const config = deps.config ?? resolveConfig(rawConfig);
+  const options = deps.options ?? healerOptions(config);
 
   // Configuration is validated against the registered rules before anything is
   // installed: a typo must fail here, not silently disable a protection.
   if (config.strictRuleIds) {
-    const unknown = unknownRuleIds(rules, healerOptions(config));
+    const unknown = unknownRuleIds(rules, options);
     if (unknown.length > 0) {
       throw new ConfigError(
         `dsh-healer: config.rules names unknown rule id(s): ${unknown.join(', ')}. ` +
@@ -202,7 +236,7 @@ export async function applyWith(
   const markers = deps.markers ?? (await createMarkerPort());
   const target = deps.runtimePrototype ?? (await resolveRuntimePrototype());
 
-  const healer: Healer = createHealer(rules, healerOptions(config));
+  const healer: Healer = createHealer(rules, options);
 
   const handle = install(
     target,
@@ -221,15 +255,62 @@ export async function applyWith(
     () => currentMode,
   );
 
+  // `install` is handed a mode **getter**, and its own `setMode` writes a
+  // `dynamicMode` that getter never reads. So the handle's setter has to write
+  // the value the getter actually returns — this closure's `currentMode` — or
+  // every runtime mode change is discarded. It was: `/heal auto on` and
+  // `/heal auto off` printed success and changed nothing, because the seam and
+  // the mode gate both read the boot value forever.
+  //
+  // (The `mode: 'off'` handle above already writes `currentMode` directly; this
+  // is the same contract for the installed path.)
+  handle.setMode = (next: string) => {
+    currentMode = next as HealMode;
+  };
+
   logger.info(
     `dsh-healer: installed (mode=${config.mode}, rules=${
-      rules
-        .filter((rule) => config.rules[rule.id]?.enabled ?? rule.enabledByDefault)
-        .map((rule) => rule.id)
-        .join(', ') || 'none'
+      enabledRuleIds(rules, options).join(', ') || 'none'
     })`,
   );
   return handle;
+}
+
+/**
+ * Dependencies `apply` accepts so the cordis entry point itself can be driven
+ * without a live host. Production passes nothing and the plugin resolves each
+ * one from the running harness.
+ *
+ * Only the marker port is injectable: the prototype and the logger are already
+ * derived from the host context, which is the thing under test.
+ */
+export interface ApplyDeps {
+  /** Marker port. Loaded from the harness when omitted. */
+  readonly markers?: MarkerPort;
+  /**
+   * The `BlockAssembler` prototype to patch.
+   *
+   * Resolved from the harness when omitted. Injected by tests so a unit test
+   * never patches the real class in the shared process.
+   */
+  readonly assemblerPrototype?: AssemblerTarget;
+}
+
+/**
+ * Whether `ancestor` is `prototype` itself or one of its prototypes.
+ *
+ * Used for the marker-bridge guard, where the live service may be an instance of
+ * a subclass: patching the subclass's method while marking through the base
+ * module is correct, because both live in the same module instance and share the
+ * identity set.
+ */
+function isPrototypeAncestorOf(ancestor: object, prototype: object): boolean {
+  let current: object | null = prototype;
+  while (current !== null) {
+    if (current === ancestor) return true;
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+  return false;
 }
 
 /**
@@ -238,7 +319,11 @@ export async function applyWith(
  * `apply` installs the patch once and returns its disposer, so disabling the
  * plugin is a true revert rather than a permanent behavioural change.
  */
-export async function apply(ctx: unknown, rawConfig?: unknown): Promise<Disposer> {
+export async function apply(
+  ctx: unknown,
+  rawConfig?: unknown,
+  deps: ApplyDeps = {},
+): Promise<Disposer> {
   const context = ctx as {
     get?: (name: string) => unknown;
     logger?: LoggerLike;
@@ -260,26 +345,144 @@ export async function apply(ctx: unknown, rawConfig?: unknown): Promise<Disposer
   }
 
   const logger = context.logger ?? silentLogger;
-  const resolvedConfig = resolveConfig(rawConfig);
+  let liveConfig = resolveConfig(rawConfig);
+
+  // The seam's healer closes over this object and the engine reads `.rules` on
+  // every pass, so rewriting the field in place is what lets a live settings
+  // change reach a running plugin. Without it the card's switches (and its mode
+  // control) only applied after a restart, because every `Config` field is
+  // `.volatile()` and `apply` read them exactly once.
+  //
+  // Typed mutably rather than as `HealerOptions`, whose `rules` is `readonly`;
+  // it is still assignable everywhere a `HealerOptions` is expected.
+  const liveOptions: { rules?: Readonly<Record<string, RuleConfig>> } = {
+    rules: liveConfig.rules,
+  };
+
+  // The marker bridge should reach the same module the live runtime was built
+  // from, and a mismatch is reported rather than fatal.
+  //
+  // `assertSeamIdentity` above cannot see this: with a live service the prototype
+  // is derived from that service, while the marker functions are *imported*. A
+  // second copy of `@deepseek-ai/dsh-llm` would then mark repaired requests in a
+  // `WeakSet` nothing reads — silent, because the marker is pure identity. A
+  // `link:` install makes that reachable (the checkout carries its own dev copy),
+  // and only the host's `NODE_PATH` keeps the bridge on the runtime's copy.
+  //
+  // It stays a warning, not a refusal, because the marker is used only when the
+  // seam *rewrites* a request (`heal` mode). Reactive recovery and `/heal` do not
+  // use it, and a host may legitimately wrap the `llm` service in a decorator
+  // whose prototype is unrelated to `LlmRuntime` — throwing there would trade a
+  // degraded marker for no recovery at all.
+  let markers = deps.markers;
+  if (markers === undefined && service !== undefined && liveConfig.mode !== 'off') {
+    markers = await createMarkerPort();
+    const bridgePrototype = await markerRuntimePrototype();
+    if (
+      bridgePrototype === null ||
+      typeof bridgePrototype !== 'object' ||
+      !isPrototypeAncestorOf(bridgePrototype, runtimePrototype)
+    ) {
+      logger.warn(
+        'dsh-healer: the marker bridge resolved a different @deepseek-ai/dsh-llm than the live ' +
+          'runtime, so a request rewritten in "heal" mode may lose its agent-loop marker. ' +
+          'Reactive recovery and /heal are unaffected. This usually means the host did not ' +
+          'export NODE_PATH, or two copies of the package are installed.',
+      );
+    }
+  }
 
   // `applyWith` is async, so the handle cannot be created inside a synchronous
   // generator: await it first, then register the teardown.
   const handle = await applyWith(rawConfig, {
     runtimePrototype,
     logger,
+    markers,
+    config: liveConfig,
+    options: liveOptions,
   });
 
+  // The cause-level patch: stop `BlockAssembler` fabricating an unnamed tool
+  // call. This is prevention, not repair — a block that is never fabricated
+  // never needs a repair, and the cascade that follows it (a stranded tool
+  // result needing a whole-message drop) never starts.
+  //
+  // It is installed in every mode that heals. `check` is audit-only, so it is
+  // skipped there: dropping a block is a repair, and the one mode an operator
+  // picks to *look* must not mutate anything.
+  let assemblerHandle: AssemblerPatchHandle | undefined;
+  if (liveConfig.mode !== 'off' && liveConfig.mode !== 'check') {
+    if (deps.assemblerPrototype !== undefined) {
+      assemblerHandle = installAssemblerPatch(deps.assemblerPrototype);
+    } else {
+      try {
+        const loaded = await loadLlmModule();
+        const BlockAssembler: unknown = loaded.BlockAssembler;
+        if (typeof BlockAssembler === 'function') {
+          assemblerHandle = installAssemblerPatch(
+            (BlockAssembler as { prototype: AssemblerTarget }).prototype,
+          );
+        } else {
+          logger.warn(
+            'dsh-healer: the resolved @deepseek-ai/dsh-llm does not export BlockAssembler, so the ' +
+              'cause-level patch was not installed; the seam patch still repairs the outbound request',
+          );
+        }
+      } catch (error) {
+        logger.warn(
+          `dsh-healer: could not install the assembler patch (${
+            error instanceof Error ? error.message : String(error)
+          }); the seam patch still repairs the outbound request`,
+        );
+      }
+    }
+  }
+
+  // Live wiring, for `/heal doctor`. Each flag records a step that `apply` can
+  // *fail to reach* without throwing — no event bus, or a `mode: off` boot — so a
+  // report is the only way to tell a working install from one that is present and
+  // inert.
+  let reactiveHookRegistered = false;
+
   // Provide user-facing `/heal` slash command when the commands service is composed.
+  // Resolve the rule configuration **once** and hand the same object to every
+  // consumer: the outbound seam, the reactive hook, `/heal`, and the settings
+  // diagnostics. Before this, the reactive repair built its healer from
+  // `DEFAULT_RULES` with no options, so a rule the operator disabled still fired
+  // when a request was rejected — the two auto-repair paths disagreed about the
+  // configuration they were meant to share.
+  const armedRules = (): readonly string[] => enabledRuleIds(DEFAULT_RULES, liveOptions);
+
+  /**
+   * The mode `/heal auto on` restores.
+   *
+   * The configured mode, not a hard-coded default, so `auto off` followed by
+   * `auto on` returns to the operator's own setting. `off` and `check` cannot be
+   * "armed" — they do not recover — so those fall back to the default.
+   */
+  const armMode = (): HealMode => {
+    const configured = liveConfig.mode;
+    return configured === 'heal' || configured === 'fail-safe' ? configured : 'fail-safe';
+  };
+
   const controller: CommandController = {
     getMode: () => handle.mode as HealMode,
     setMode: (m) => {
       handle.setMode?.(m);
       logger.info(`dsh-healer: mode changed to "${m}" via /heal command`);
     },
-    activeRules: () =>
-      DEFAULT_RULES.filter(
-        (rule) => resolvedConfig.rules[rule.id]?.enabled ?? rule.enabledByDefault,
-      ).map((rule) => rule.id),
+    activeRules: () => armedRules(),
+    healOptions: () => liveOptions,
+    armMode,
+    diagnose: (session) => ({
+      mode: handle.mode as HealMode,
+      rules: armedRules(),
+      patched: runtimePrototype[PATCH_MARKER] !== undefined,
+      assembler: assemblerHandle !== undefined,
+      reactiveHook: reactiveHookRegistered,
+      projectionHook: unregisterProjectionHook !== undefined,
+      projection: projectionAvailable(session),
+    }),
   };
 
   let unregisterCommand: (() => void) | void;
@@ -303,6 +506,8 @@ export async function apply(ctx: unknown, rawConfig?: unknown): Promise<Disposer
         tryRegister(cmdService);
       },
     );
+  } else {
+    logger.info('dsh-healer: this host has no commands service; /heal is unavailable');
   }
 
   // The native post-failure hook.
@@ -318,29 +523,151 @@ export async function apply(ctx: unknown, rawConfig?: unknown): Promise<Disposer
       'agent/request-error',
       async ({ agent, failure, signal }: RequestErrorPayload, next: () => Promise<unknown>) => {
         if (signal?.aborted) return next();
-        if (controller.getMode() === 'off') return next();
+        // Only the modes that promise automatic recovery may rewrite the
+        // projection and retry. `off` is disabled, and `check` is documented as
+        // audit-only: repairing there would make the one mode an operator picks
+        // to *look* silently the mode that mutates a live session.
+        const mode = controller.getMode();
+        if (mode !== 'fail-safe' && mode !== 'heal') return next();
         if (!isRecoverableError(failure)) return next();
 
         const session = agent?.session;
         if (session === undefined) return next();
 
-        const repaired = repairSessionSurface(session);
-        if (repaired === 0) return next();
+        const repair = repairSessionSurface(session, liveOptions);
+        // A whole-message drop is not expressible in the projection map, so it is
+        // reported rather than retried: a pass that projected nothing would
+        // re-send a byte-identical request and be rejected identically. Retrying
+        // is only useful once a repaired message actually reaches the provider.
+        if (repair.unaligned > 0) {
+          logger.warn(
+            `dsh-healer: ${repair.unaligned} repair(s) could not be aligned with the session ` +
+              'surface and were not written; the history is left unchanged rather than written ' +
+              'onto the wrong sequence',
+          );
+        }
+        if (repair.unprojectable > 0) {
+          logger.warn(
+            `dsh-healer: ${repair.unprojectable} defective message(s) cannot be projected in ` +
+              'memory (a whole-message drop needs a surface rewrite, which this plugin does not ' +
+              'perform), so history is only partially repaired',
+          );
+        }
+        if (repair.projected === 0) return next();
 
         logger.info(
-          `dsh-healer: post-failure hook repaired ${repaired} defective message(s) in memory; retrying`,
+          `dsh-healer: post-failure hook projected ${repair.projected} repaired message(s) in ` +
+            'memory; retrying',
         );
         return { kind: 'retry' };
       },
     );
     unregisterErrorHook = errorListener;
+    reactiveHookRegistered = true;
+  } else {
+    // A host with no event bus cannot dispatch `agent/request-error`, so in the
+    // default mode this plugin would install a pass-through patch and repair
+    // nothing — the exact "looks healthy, does nothing" failure the seam guards
+    // exist to prevent. Say so instead of staying quiet.
+    logger.warn(
+      'dsh-healer: the host context exposes no event bus, so the reactive ' +
+        '"agent/request-error" hook was NOT registered; fail-safe recovery is inactive in this ' +
+        'host (only /heal and proactive mode can repair history here)',
+    );
+  }
+
+  // The proactive projection hook.
+  //
+  // `agent/pre-step` runs before every step's request is derived, and
+  // `dsh-agent-loop` builds that request from `session.deriveMessages()` — which
+  // applies the session's message projection (`dsh-session`'s
+  // `deriveEventMessage` returns the projected message when one exists). Repairing
+  // the projection here therefore makes the request valid **by construction**,
+  // which is what lets the seam patch stop being the primary healing path.
+  //
+  // Only `heal` mode is proactive. `fail-safe` is the reactive mode by contract,
+  // `check` is audit-only, and `off` installs nothing.
+  let unregisterProjectionHook: (() => void) | void;
+  if (typeof (context as { on?: unknown }).on === 'function') {
+    const projectionListener = (context as { on: (event: string, cb: unknown) => () => void }).on(
+      'agent/pre-step',
+      async ({ agent, signal }: PreStepPayload, next: () => Promise<unknown>) => {
+        if (signal?.aborted) return next();
+        if (controller.getMode() !== 'heal') return next();
+        const session = agent?.session;
+        if (session === undefined) return next();
+
+        const repair = repairSessionSurface(session, liveOptions);
+        if (repair.projected > 0) {
+          logger.info(
+            `dsh-healer: pre-step projected ${repair.projected} repaired message(s) in memory`,
+          );
+        }
+        return next();
+      },
+    );
+    unregisterProjectionHook = projectionListener;
+  }
+
+  // Live settings changes.
+  //
+  // Every `Config` field is `.volatile()`, which is the Harness's contract for
+  // "this value may change while the plugin runs": the host commits the new value
+  // without remounting and dispatches `loader/volatile-update`. Reading the
+  // settings once in `apply` therefore made the settings card restart-only, even
+  // though both of its repair switches and its mode control are exactly the
+  // fields this event is for.
+  //
+  // A `mode: off` boot installed no patch, so re-arming from the card is
+  // impossible — say so rather than accepting the edit silently.
+  let unregisterVolatile: (() => void) | void;
+  const bootedOff = liveConfig.mode === 'off';
+  if (typeof (context as { on?: unknown }).on === 'function') {
+    unregisterVolatile = (context as { on: (event: string, cb: () => void) => () => void }).on(
+      'loader/volatile-update',
+      () => {
+        let next: HealConfig;
+        try {
+          // Re-resolving the same raw object re-reads every volatile field: the
+          // values live behind `.get()`, not in the object captured at mount.
+          next = resolveConfig(rawConfig);
+        } catch (error) {
+          // The host validates before persisting, so this is a programming error
+          // rather than a user mistake; keep the previous configuration running
+          // and say what was rejected.
+          logger.warn(
+            `dsh-healer: ignoring an invalid live settings update (${
+              error instanceof Error ? error.message : String(error)
+            }); the previous configuration stays in effect`,
+          );
+          return;
+        }
+        liveConfig = next;
+        liveOptions.rules = next.rules;
+        if (!bootedOff) handle.setMode?.(next.mode);
+        logger.info(
+          `dsh-healer: settings reloaded (mode=${
+            bootedOff ? 'off' : next.mode
+          }, rules=${enabledRuleIds(DEFAULT_RULES, liveOptions).join(', ') || 'none'})`,
+        );
+        if (bootedOff && next.mode !== 'off') {
+          logger.warn(
+            'dsh-healer: this host booted with mode "off", so no seam patch exists to arm; ' +
+              'restart DSH with a mode that recovers to apply the new setting',
+          );
+        }
+      },
+    );
   }
 
   const patchDisposer = toDisposer(handle);
   const combinedDisposer = (() => {
     patchDisposer();
+    assemblerHandle?.dispose();
     if (typeof unregisterCommand === 'function') unregisterCommand();
     if (typeof unregisterErrorHook === 'function') unregisterErrorHook();
+    if (typeof unregisterProjectionHook === 'function') unregisterProjectionHook();
+    if (typeof unregisterVolatile === 'function') unregisterVolatile();
   }) as Disposer;
   combinedDisposer.dispose = () => combinedDisposer();
   return combinedDisposer;

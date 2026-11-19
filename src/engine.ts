@@ -36,7 +36,7 @@
  * @module dsh-healer/engine
  */
 
-import { hasType, readString } from './narrow.ts';
+import { hasType, isRecord, readString } from './narrow.ts';
 import type {
   AppliedFix,
   Finding,
@@ -82,6 +82,24 @@ function isEnabled(rule: Rule, options: HealerOptions | undefined): boolean {
   return override === undefined ? rule.enabledByDefault : override.enabled;
 }
 
+/**
+ * The ids of the rules a resolved configuration actually arms.
+ *
+ * Exported because three call sites used to spell this filter out by hand — the
+ * install log, `/heal`'s diagnostics, and the command controller's rule list —
+ * and a fourth resolved `DEFAULT_RULES` with no options at all. That fourth one
+ * was the bug: the reactive auto-repair path ignored `config.rules` while the
+ * outbound seam honoured it, so a rule the operator disabled still fired when a
+ * request was rejected. One helper makes that class of drift a compile-time
+ * impossibility rather than something a reviewer has to notice.
+ */
+export function enabledRuleIds(
+  rules: readonly Rule[],
+  options: HealerOptions | undefined,
+): readonly string[] {
+  return rules.filter((rule) => isEnabled(rule, options)).map((rule) => rule.id);
+}
+
 /** Configured rule ids that no registered rule provides. */
 export function unknownRuleIds(
   rules: readonly Rule[],
@@ -96,14 +114,16 @@ export function unknownRuleIds(
  *
  * A `tool-call` parked in another role does not count: only the assistant's
  * calls are sent as calls, so a result answering a non-assistant "call" is
- * genuinely orphaned.
+ * genuinely orphaned. Both block tags the content rules accept (`tool-call` and
+ * the forward-compatible `tool_use`) count, or a `tool_use`-tagged call would look
+ * missing and its result would be dropped as stranded.
  */
 function collectToolCallIds(messages: readonly MessageLike[]): Set<string> {
   const ids = new Set<string>();
   for (const message of messages) {
     if (message.role !== 'assistant') continue;
     for (const block of message.content) {
-      if (!hasType(block, 'tool-call')) continue;
+      if (!hasType(block, 'tool-call') && !hasType(block, 'tool_use')) continue;
       const id = readString(block, 'id');
       if (id !== undefined && id.length > 0) ids.add(id);
     }
@@ -359,27 +379,73 @@ function runPass(
   let base: readonly MessageLike[] | undefined;
 
   /**
-   * One reused context per pass. Only `index` and `survivingToolCallIds` change
-   * between calls; `messages` is fixed for the rule.
+   * The list behind the lazily-built surviving-id index, and the set itself.
+   *
+   * Two message rules read the surviving list for different reasons, but only
+   * `orphan-tool-result` needs the id set. Building it per rule turned a derived
+   * index into one allocation per message rule — measured, it pushed the clean
+   * pass over a tool-call history past the zero-copy budget once a third message
+   * rule shipped. The getter keeps that cost at exactly one set per pass.
+   */
+  let idsFor: readonly MessageLike[] | undefined;
+  let ids: ReadonlySet<string> | undefined;
+
+  /**
+   * One reused context per pass. `index`, `listIndex` and `messages` change
+   * between calls; `survivingToolCallIds` is the lazy derived index above.
    */
   const messageCtx = {
     phase: 'message' as const,
     index: 0,
+    listIndex: 0,
     messages: messages as readonly MessageLike[],
-    survivingToolCallIds: new Set<string>(),
+    get survivingToolCallIds(): ReadonlySet<string> {
+      return (ids ??= collectToolCallIds(idsFor ?? []));
+    },
   };
 
   for (let r = 0; r < messageRules.length; r += 1) {
     const rule = messageRules[r]!;
-    const list = (base ??= projectContent());
+    const baseList = (base ??= projectContent());
+
+    // A later message rule judges the list as the earlier ones left it. That is
+    // what makes the repair cascade inside `heal` instead of one rule per call:
+    // `orphan-tool-call` removes a call from an assistant message, and the result
+    // that answered nothing any more is then genuinely stranded for
+    // `orphan-tool-result`, which runs next. Seeing only drops here would leave
+    // that result in the healed list — and a second pass would then remove it,
+    // breaking the idempotence invariant. The copy is paid only when a rule
+    // actually replaced something, which is the defect path.
+    const dropped = droppedIndexes;
+    const replaced = replacedMessages;
+    const list =
+      replaced === undefined
+        ? baseList
+        : baseList.map((message, index) => {
+            if (!replaced.has(index)) return message;
+            const replacement = replaced.get(index);
+            // A message role can in principle be replaced with anything (the
+            // contract types the value as `unknown`), and the final projection
+            // still carries it as the caller asked. A later rule cannot judge a
+            // non-message, so it is shown the original rather than crashing on
+            // `replacement.role`. The shipped rules always replace with a message.
+            return isRecord(replacement) ? (replacement as MessageLike) : message;
+          });
 
     // The surviving list is the whole list until something is dropped; only then
     // is a filtered copy worth building.
-    const dropped = droppedIndexes;
     const surviving = dropped === undefined ? list : list.filter((_, index) => !dropped.has(index));
 
     messageCtx.messages = surviving;
-    messageCtx.survivingToolCallIds = collectToolCallIds(surviving);
+    idsFor = surviving;
+    ids = undefined;
+
+    // Position in `surviving` of the next message this rule judges. `index`
+    // cannot serve as one once an earlier rule dropped a message, so the
+    // neighbour-reading rules need this counter. It counts the messages the
+    // engine visits — which are exactly the elements of `surviving` — so the
+    // two stay aligned even if this rule drops something mid-pass.
+    let listIndex = 0;
 
     // Iterate the full list and skip dropped positions, so every message keeps
     // its original index without an `indexOf` scan.
@@ -388,9 +454,12 @@ function runPass(
       if (droppedIndexes?.has(position) === true) continue;
       if (!roleAllowed(rule, message.role)) {
         noteRoleSkip(rule.id, message.role);
+        listIndex += 1;
         continue;
       }
       messageCtx.index = position;
+      messageCtx.listIndex = listIndex;
+      listIndex += 1;
       const reported = asFindings(rule.detect(message, messageCtx));
       for (let f = 0; f < reported.length; f += 1) {
         const raw = reported[f]!;
@@ -403,7 +472,9 @@ function runPass(
         };
         findings.push(finding);
         if (!repair) continue;
-        const decision = rule.repair(finding, { phase: 'message', messages });
+        // `surviving` is the exact list `detect` was shown for this rule pass, so
+        // a rule that re-reads the list in `repair` cannot see a different one.
+        const decision = rule.repair(finding, { phase: 'message', messages: surviving });
         if (decision.action === 'keep') continue;
         // A message rule may replace the whole message or drop it. Treating
         // anything that is not `keep` as a drop would silently discard a message

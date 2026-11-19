@@ -7,7 +7,16 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'vite-plus/test';
-import { EN, FIELDS, GROUPS, NS, STRINGS, apply, type ClientContextLike } from '../src/client.ts';
+import {
+  EN,
+  FIELDS,
+  GROUPS,
+  NS,
+  STRINGS,
+  apply,
+  inject,
+  type ClientContextLike,
+} from '../src/client.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -213,5 +222,58 @@ describe('shipped client bundle agrees with the model', () => {
     for (const group of GROUPS) {
       assert.ok(bundle.includes(group.id), `lib/client.js is missing group "${group.id}"`);
     }
+  });
+});
+
+describe('the shipped client bundle matches its typed source', () => {
+  /**
+   * `lib/client.js` is hand-written and is the file the Web GUI actually loads
+   * (`package.json` exports `./client` to it). `src/client.ts` is the typed
+   * source: it carries the same dictionaries, field metadata, groups and
+   * `inject` list, and it is the file the tests above exercise.
+   *
+   * That is two copies of one settings card, which is a drift waiting to happen:
+   * editing the typed source changes nothing a user sees, and nothing fails.
+   * Until the bundle is generated from the source (see the Dev Note in
+   * README.md), this test is the only thing standing between the two.
+   *
+   * The bundle is executed with stubbed `react` and UI primitives because this
+   * package has no runtime dependencies; only the exported constants are read,
+   * never a component.
+   */
+  function shippedBundle(): {
+    readonly inject: readonly string[];
+    readonly STRINGS: unknown;
+    readonly FIELDS: unknown;
+    readonly GROUPS: unknown;
+  } {
+    const code = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8');
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    const requireStub = (id: string): unknown =>
+      id === 'react'
+        ? { createElement: () => ({}) }
+        : { Tag: {}, Button: {}, settingsTextField: () => ({}) };
+    // `window` stays undefined so the bundle takes its CommonJS branch.
+    new Function('module', 'require', 'window', code)(mod, requireStub, undefined);
+    return mod.exports as never;
+  }
+
+  it('exports the same inject list', () => {
+    assert.deepEqual([...shippedBundle().inject], [...inject]);
+  });
+
+  it('carries the same English and Chinese dictionaries', () => {
+    assert.deepEqual(shippedBundle().STRINGS, STRINGS);
+  });
+
+  it('carries the same field metadata and group layout', () => {
+    assert.deepEqual(shippedBundle().FIELDS, FIELDS);
+    assert.deepEqual(shippedBundle().GROUPS, GROUPS);
+  });
+
+  it('names the settings element with the same namespace', () => {
+    const code = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8');
+    assert.match(code, new RegExp(`const NS = '${NS}'`));
+    assert.match(code, /id: 'dsh-healer', factory: factory/);
   });
 });

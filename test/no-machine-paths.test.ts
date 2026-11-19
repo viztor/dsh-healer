@@ -10,8 +10,13 @@
  *
  *   1. A literal path: `/Users/<name>/…`, `/home/<name>/…`, `C:\Users\…`.
  *   2. The **DSH session directory encoding**, which replaces a path's separators
- *      with dashes: `/Users/viz/dev/zesto` becomes `--Users-viz-dev-zesto--`.
+ *      with dashes: `/home/you/projects/demo` becomes `--home-you-projects-demo--`.
  *      A grep for `/Users/` does not find it, and it leaks exactly as much.
+ *
+ * This file itself carried a real home path in this comment from the first commit,
+ * masked by its own self-exclusion — which is exactly the failure a guard is
+ * supposed to make impossible. The examples here are placeholders for that reason,
+ * and the exclusion stays narrow (`SELF` only) so a second one cannot hide.
  *
  * A first version of the audit script and two documents carried form 2 without
  * anyone noticing, which is why this is a test and not a habit.
@@ -34,8 +39,15 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SKIP = new Set(['.git', 'node_modules', 'coverage']);
 const SELF = 'no-machine-paths.test.ts';
 
-/** Text files worth scanning; binary and lock files are skipped. */
-const TEXT = /\.(ts|mts|mjs|js|json|md|yml|yaml)$/;
+/**
+ * Text files worth scanning; binary and lock files are skipped.
+ *
+ * `.svg` and `.py` are in the set because the package now ships feature previews
+ * and a Python artwork generator. Both are hand-checked today; a format the guard
+ * does not read is a format where a path can hide, and the previews are published
+ * assets rather than build output.
+ */
+const TEXT = /\.(ts|mts|mjs|js|json|md|yml|yaml|svg|py)$/;
 
 /** Every tracked-looking file under the root. */
 function walk(dir: string): string[] {

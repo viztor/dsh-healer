@@ -73,6 +73,19 @@ graph TD
 
 **Critical path:** `G0 → N1 → N4 → N6 → N8 → N14 → N16 → N19 → N20 → G1`.
 
+### Post-release amendment: the three layers
+
+The graph above describes the original single-seam design. DECISIONS.md **D-22**
+adds two earlier layers and demotes the seam to a drop fallback:
+
+| Layer   | Node                      | Write scope                                                | Exit gate                                                                                                                                                                 |
+| ------- | ------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cause   | **N22 · assembler patch** | `src/assembler.ts`, `test/assembler.test.ts`               | A real `BlockAssembler` fed a tool-call block with no name delta emits **no** block; a named call survives; `dispose` restores the fabricating behaviour.                 |
+| Symptom | **N23 · projection hook** | `src/index.ts` (`agent/pre-step`), `test/reactive.test.ts` | In `heal` mode a defective session is projected before `next()`; `fail-safe`, `check` and `off` project nothing; an aborted step is skipped; a second pass is idempotent. |
+
+N22 and N23 are independent of N14 and of each other; the seam (N14) remains the
+only layer that can express a whole-message drop.
+
 ---
 
 ## 2. Nodes
@@ -256,11 +269,13 @@ asserts a message that became empty is reported and a non-empty one is not.
 **Depends:** N4, N6 · **Write scope:** `src/rules/index.ts`
 
 Export the shipped set as an **ordinary array**:
-`[tool-call-name (on), tool-call-arguments (off), orphan-tool-result (on), empty-assistant-message (off)]`.
+`[tool-call-name (on), tool-call-arguments (off), tool-call-order (on), orphan-tool-call (on), orphan-tool-result (on), empty-assistant-message (off)]`.
 No engine import, no ordering metadata — ordering is the engine's business.
+(`tool-call-order` and `orphan-tool-call` were added after this graph was drawn; §8
+records that pass and the reclassification of the orphan class.)
 
 **Exit gate:** a test asserts the array's membership, each rule's
-`enabledByDefault`, and that ids are unique; a test asserts adding a fifth dummy
+`enabledByDefault`, and that ids are unique; a test asserts adding an extra dummy
 rule to a local array requires no change to `engine.ts` or `patch.ts`
 (mechanically: those files do not import the rule set).
 
@@ -373,20 +388,25 @@ export function wrapStreamWithRegistration(original, heal) {
 
 The wrapper must, in order:
 
-1. Fast-path: if nothing is dropped, call
+1. **Auxiliary-call guard:** if `options.purpose` is a non-empty string, call
+   `original.call(this, options, prepared)` with the **input reference** and
+   return — the seam is host-wide, and the auto-review reviewer, session-title
+   and compaction callers must receive exactly the request they built
+   (DECISIONS.md D-21).
+2. Fast-path: if nothing is dropped, call
    `original.call(this, options, prepared)` with the **input reference** — no
    spread, no re-mark, no allocation.
-2. Otherwise build `{ ...options, messages: healed.messages }`.
-3. **Re-mark** with `markAgentLoopRequest(next)` when
+3. Otherwise build `{ ...options, messages: healed.messages }`.
+4. **Re-mark** with `markAgentLoopRequest(next)` when
    `isAgentLoopRequest(options)` — the marker is a `WeakSet` keyed by identity,
    and losing it silently skips `dsh-session-title`'s main-request path.
-4. `return original.call(this, next, prepared)` — return the value unchanged.
-5. Be a plain synchronous function: not `async`, no `await`, no iterable
+5. `return original.call(this, next, prepared)` — return the value unchanged.
+6. Be a plain synchronous function: not `async`, no `await`, no iterable
    consumption.
-6. **Never mutate.** Do not write to `options`, `options.messages`, or any
+7. **Never mutate.** Do not write to `options`, `options.messages`, or any
    message — the freeze is not universal (DECISIONS.md D-4a), so immutability is
    this plugin's own contract, not the host's guarantee.
-7. Expose `install()` / `dispose()` guarded by
+8. Expose `install()` / `dispose()` guarded by
    `Symbol.for('dsh-healer.patched')` on the prototype; `dispose` restores the
    original method so disabling the plugin is a true revert.
 
@@ -593,31 +613,31 @@ N9/N10/N11 (separate test files), N2/N15.
 
 ## 5. Implementation status
 
-| Node                               | Status      | Evidence                                                                                                                                                                                                                           |
-| ---------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| G0 · spec freeze                   | **partial** | `SPEC.md` annotated with the two shipping defects and a pointer to the corrections; the 12 corrections in DECISIONS.md §B are documented but not applied in place (deliberate — see D-20)                                          |
-| N1 · contracts                     | **done**    | `src/types.ts`; pure types, no value imports                                                                                                                                                                                       |
-| N2 · fixtures                      | **done**    | 5 fixtures in `test/fixtures/`, contract-tested in `test/replay.test.ts`; a second independent occurrence was found that the first extraction missed                                                                               |
-| N3 · engine core                   | **done**    | `src/engine.ts` — phase order, role scoping, enablement, identity, accounting                                                                                                                                                      |
-| N4 · tool-call-name                | **done**    | `src/rules/tool-call-name.ts`                                                                                                                                                                                                      |
-| N5 · tool-call-arguments           | **done**    | `src/rules/tool-call-arguments.ts`; normalises to `{}`, ships disabled                                                                                                                                                             |
-| N6 · orphan-tool-result            | **done**    | `src/rules/orphan-tool-result.ts`                                                                                                                                                                                                  |
-| N7 · empty-assistant-message       | **done**    | `src/rules/empty-assistant-message.ts`; ships disabled                                                                                                                                                                             |
-| N8 · default rule set              | **done**    | `src/rules/index.ts`; a plain array                                                                                                                                                                                                |
-| N9 · engine invariants             | **done**    | `test/engine.test.ts`, 21 tests against fake rules                                                                                                                                                                                 |
-| N10 · check-only path              | **done**    | `test/engine.test.ts` + `test/plugin.test.ts` (`mode: check` leaves the request byte-identical)                                                                                                                                    |
-| N11 · rule unit matrices           | **done**    | `test/rules/*` — 175 tests, each file importing only its own rule                                                                                                                                                                  |
-| N12 · cross-model fixtures         | **done**    | `test/cross-model.test.ts`; three protocol projections agree                                                                                                                                                                       |
-| N13 · settings schema              | **done**    | `src/config.ts`; unknown rule ids are an error                                                                                                                                                                                     |
-| N14 · patch wrapper                | **done**    | `src/patch.ts`                                                                                                                                                                                                                     |
-| N15 · package skeleton             | **done**    | `package.json`, `cordis.patch.yml`, `tsconfig.*`                                                                                                                                                                                   |
-| N16 · streaming pass-through       | **done**    | `test/patch.test.ts` (sentinel identity) + `test/integration.test.ts` (real prototype, wrapping listener)                                                                                                                          |
-| N17 · seam guards                  | **done**    | `install` throws `SEAM_MISSING`; `assertSeamIdentity` throws `SEAM_IDENTITY_MISMATCH`                                                                                                                                              |
-| N18 · plugin apply                 | **done**    | `src/index.ts`, `applyWith` + `apply`                                                                                                                                                                                              |
-| N19 · integration, both call paths | **done**    | `test/integration.test.ts` against the real `LlmRuntime.prototype`                                                                                                                                                                 |
-| N20 · live session replay          | **done**    | `test/replay.test.ts`; fixtures asserted byte-identical                                                                                                                                                                            |
-| G1 · release gate                  | **done**    | 515 tests pass; 46/46 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                                              |
-| N21 · upstream handoff             | **done**    | `upstream/REPORT.md` + `upstream/assembler-fix.ts`; the fix is verified against the real package by `scripts/verify-upstream-fix.mjs`, which proves the defect reproduces before the fix and never writes to the live installation |
+| Node                               | Status      | Evidence                                                                                                                                                                                                                          |
+| ---------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G0 · spec freeze                   | **partial** | `SPEC.md` annotated with the two shipping defects and a pointer to the corrections; the 12 corrections in DECISIONS.md §B are documented but not applied in place (deliberate — see D-20)                                         |
+| N1 · contracts                     | **done**    | `src/types.ts`; pure types, no value imports                                                                                                                                                                                      |
+| N2 · fixtures                      | **done**    | 5 fixtures in `test/fixtures/`, contract-tested in `test/replay.test.ts`; a second independent occurrence was found that the first extraction missed                                                                              |
+| N3 · engine core                   | **done**    | `src/engine.ts` — phase order, role scoping, enablement, identity, accounting                                                                                                                                                     |
+| N4 · tool-call-name                | **done**    | `src/rules/tool-call-name.ts`                                                                                                                                                                                                     |
+| N5 · tool-call-arguments           | **done**    | `src/rules/tool-call-arguments.ts`; normalises to `{}`, ships disabled                                                                                                                                                            |
+| N6 · orphan-tool-result            | **done**    | `src/rules/orphan-tool-result.ts`                                                                                                                                                                                                 |
+| N7 · empty-assistant-message       | **done**    | `src/rules/empty-assistant-message.ts`; ships disabled                                                                                                                                                                            |
+| N8 · default rule set              | **done**    | `src/rules/index.ts`; a plain array                                                                                                                                                                                               |
+| N9 · engine invariants             | **done**    | `test/engine.test.ts`, 21 tests against fake rules                                                                                                                                                                                |
+| N10 · check-only path              | **done**    | `test/engine.test.ts` + `test/plugin.test.ts` (`mode: check` leaves the request byte-identical)                                                                                                                                   |
+| N11 · rule unit matrices           | **done**    | `test/rules/*` — 247 tests, each file importing only its own rule                                                                                                                                                                 |
+| N12 · cross-model fixtures         | **done**    | `test/cross-model.test.ts`; three protocol projections agree                                                                                                                                                                      |
+| N13 · settings schema              | **done**    | `src/config.ts`; unknown rule ids are an error                                                                                                                                                                                    |
+| N14 · patch wrapper                | **done**    | `src/patch.ts`                                                                                                                                                                                                                    |
+| N15 · package skeleton             | **done**    | `package.json`, `cordis.patch.yml`, `tsconfig.*`                                                                                                                                                                                  |
+| N16 · streaming pass-through       | **done**    | `test/patch.test.ts` (sentinel identity) + `test/integration.test.ts` (real prototype, wrapping listener)                                                                                                                         |
+| N17 · seam guards                  | **done**    | `install` throws `SEAM_MISSING`; `assertSeamIdentity` throws `SEAM_IDENTITY_MISMATCH`                                                                                                                                             |
+| N18 · plugin apply                 | **done**    | `src/index.ts`, `applyWith` + `apply`                                                                                                                                                                                             |
+| N19 · integration, both call paths | **done**    | `test/integration.test.ts` against the real `LlmRuntime.prototype`                                                                                                                                                                |
+| N20 · live session replay          | **done**    | `test/replay.test.ts`; fixtures asserted byte-identical                                                                                                                                                                           |
+| G1 · release gate                  | **done**    | 716 tests (714 passing, 2 skipped); 54/54 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                         |
+| N21 · upstream handoff             | **done**    | `upstream/REPORT.md` + `upstream/assembler-fix.ts`; the fix is verified against the real package by `scripts/verify-upstream-fix.ts`, which proves the defect reproduces before the fix and never writes to the live installation |
 
 ### Defects found and fixed during implementation
 
@@ -661,7 +681,7 @@ Added:
 
 | Technique              | Where                         | Result                                                                         |
 | ---------------------- | ----------------------------- | ------------------------------------------------------------------------------ |
-| Mutation testing       | `scripts/mutate.mjs`          | **46/46 mutants caught** — each breaks one invariant and the suite must go red |
+| Mutation testing       | `scripts/mutate.ts`           | **54/54 mutants caught** — each breaks one invariant and the suite must go red |
 | Property / fuzz        | `test/fuzz.test.ts`           | 400 seeded malformed histories × 11 invariants                                 |
 | Scale and concurrency  | `test/scale.test.ts`          | 1,200-message history, linearity, in-flight isolation                          |
 | Engine replace path    | `test/engine-replace.test.ts` | the path no shipped default reaches                                            |
@@ -690,7 +710,7 @@ The root cause is upstream: `BlockAssembler.assemble()` fabricates a `tool-call`
 with an empty name from a bare `block-start`, while the stream recorder refuses
 to store exactly that shape (`assistant-stream.js:404`). Delivered as
 `upstream/REPORT.md` plus `upstream/assembler-fix.ts`, with the fix **verified**
-rather than described: `scripts/verify-upstream-fix.mjs` builds a sandbox from
+rather than described: `scripts/verify-upstream-fix.ts` builds a sandbox from
 the installed package, proves the sandbox reproduces the defect before the fix,
 applies the fix to the sandbox only, and runs the spec.
 
@@ -718,3 +738,44 @@ And a correction to a claim made during that work: cordis runs **both** a
 returned disposer and one yielded from `ctx.effect`. An intermediate rewrite to
 yield the teardown was unnecessary and was reverted; a surviving mutant is what
 exposed the bad reasoning.
+
+---
+
+## 8. Interleaved-tool_use pass (after the graph)
+
+The reported 400 was traced after the graph's passes had closed, and the trace
+corrected the diagnosis: the failing assistant turn interleaved two tool calls
+around a text block, and the next message paired both results. It is recorded here
+rather than drawn into the graph because every node it touches already existed.
+
+**Rules.** `src/rules/tool-call-order.ts` — a message rule over `assistant`
+messages, enabled by default. It reports a non-tool-call block after a tool call
+and replaces the message with its content reordered to `[...nonCalls, ...calls]`,
+stable in both groups; every block survives. It needs no tail guard: interleaved
+content is a property of a settled message. `src/rules/orphan-tool-call.ts` stays
+enabled as the **sibling** class (same provider wording when a result is genuinely
+absent); the v4-log sweep found 0 closed-history instances, and it is documented as
+defensive, not as the incident's repair.
+
+**Engine.** A later message rule now sees earlier message-rule replacements, not
+only drops, so the message-phase cascade lands in one pass;
+`MessageDetectContext` gained `listIndex` (the position in the surviving list) next
+to `index` (the original coordinate a finding reports); a non-message replacement
+is ignored for later rules rather than crashing them; and the surviving-id index is
+now a lazy getter (one set per pass, on first read) because the eager per-rule
+build pushed the clean pass past the zero-copy gate.
+
+**Tests.** `test/rules/tool-call-order.test.ts` (unit matrix),
+`test/fixtures/interleaved-assistant.json` + `test/replay.test.ts` (the recorded
+shape and its replay), `test/engine-replace.test.ts` (the incident through the
+shipped rules), `test/reactive.test.ts` (the hook projects the reorder and retries),
+`test/command.test.ts` / `test/session-invariants.test.ts` (`/heal` and the
+independent audit count `interleavedMessages`). Eight mutants were added in total
+across the two passes: for this shape, treating a standard text-then-calls turn as
+interleaved, dropping the interleaved content instead of moving it, reversing the
+blocks instead of the calls-to-the-end reorder (caught by the rule matrix), and
+building the id index eagerly for every rule (caught by the scale gate).
+
+**Counts.** 54/54 mutants; 716 tests (714 passing, 2 skipped). No live 400→200 was
+run for this shape — the diagnosis is offline, from the persisted error text and
+the reconstructed wire body — see TESTPLAN §3v and C10.
