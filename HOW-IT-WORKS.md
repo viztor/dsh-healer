@@ -846,4 +846,4 @@ instead of the fixture they describe.
 | §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
 | §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
 | §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
-| Every invariant above        | `scripts/mutate.ts` — 69 mutants, each must be caught                                      |
+| Every invariant above        | `scripts/mutate.ts` — 70 mutants, each must be caught                                      |

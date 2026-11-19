@@ -412,6 +412,28 @@ export async function apply(
   }
 
   const logger = context.logger ?? silentLogger;
+
+  /**
+   * Subscribe to a host event, or warn and continue when the host refuses.
+   *
+   * A listener that cannot be registered must not take the patches down with it:
+   * the seam and the assembler patch are already installed by this point, and a
+   * leaked patch would keep healing requests for a plugin the host reported as
+   * failed.
+   */
+  const tryOn = (event: string, listener: unknown): (() => void) | undefined => {
+    try {
+      return (context as { on: (e: string, cb: unknown) => () => void }).on(event, listener);
+    } catch (error) {
+      logger.warn(
+        `dsh-healer: could not subscribe to "${event}" (${
+          error instanceof Error ? error.message : String(error)
+        }); that path is inactive`,
+      );
+      return undefined;
+    }
+  };
+
   let liveConfig = resolveConfig(rawConfig);
 
   // The seam's healer closes over this object and the engine reads `.rules` on
@@ -627,7 +649,7 @@ export async function apply(
   // sequence numbers and the GUI projection cache stay in sync.
   let unregisterErrorHook: (() => void) | void;
   if (typeof (context as { on?: unknown }).on === 'function') {
-    const errorListener = (context as { on: (event: string, cb: unknown) => () => void }).on(
+    const errorListener = tryOn(
       'agent/request-error',
       async ({ agent, failure, signal }: RequestErrorPayload, next: () => Promise<unknown>) => {
         if (signal?.aborted) return next();
@@ -680,7 +702,7 @@ export async function apply(
   // `check` is audit-only, and `off` installs nothing.
   let unregisterProjectionHook: (() => void) | void;
   if (typeof (context as { on?: unknown }).on === 'function') {
-    const projectionListener = (context as { on: (event: string, cb: unknown) => () => void }).on(
+    const projectionListener = tryOn(
       'agent/pre-step',
       async ({ agent, signal }: PreStepPayload, next: () => Promise<unknown>) => {
         if (signal?.aborted) return next();
@@ -710,45 +732,42 @@ export async function apply(
   let unregisterVolatile: (() => void) | void;
   const bootedOff = liveConfig.mode === 'off';
   if (typeof (context as { on?: unknown }).on === 'function') {
-    unregisterVolatile = (context as { on: (event: string, cb: () => void) => () => void }).on(
-      'loader/volatile-update',
-      () => {
-        let next: HealConfig;
-        try {
-          // Re-resolving the same raw object re-reads every volatile field: the
-          // values live behind `.get()`, not in the object captured at mount.
-          next = resolveConfig(rawConfig);
-        } catch (error) {
-          // The host validates before persisting, so this is a programming error
-          // rather than a user mistake; keep the previous configuration running
-          // and say what was rejected.
-          logger.warn(
-            `dsh-healer: ignoring an invalid live settings update (${
-              error instanceof Error ? error.message : String(error)
-            }); the previous configuration stays in effect`,
-          );
-          return;
-        }
-        liveConfig = next;
-        liveOptions.rules = next.rules;
-        if (!bootedOff) handle.setMode?.(next.mode);
-        // The cause-level patch follows the mode too: `off` and `check` must stop
-        // dropping blocks, and a switch back must resume. It is independent of the
-        // seam, so it is synced even when the host booted with `mode: off`.
-        syncAssembler(next.mode);
-        logger.info(
-          `dsh-healer: settings reloaded (mode=${
-            bootedOff ? 'off' : next.mode
-          }, rules=${enabledRuleIds(DEFAULT_RULES, liveOptions).join(', ') || 'none'})`,
+    unregisterVolatile = tryOn('loader/volatile-update', () => {
+      let next: HealConfig;
+      try {
+        // Re-resolving the same raw object re-reads every volatile field: the
+        // values live behind `.get()`, not in the object captured at mount.
+        next = resolveConfig(rawConfig);
+      } catch (error) {
+        // The host validates before persisting, so this is a programming error
+        // rather than a user mistake; keep the previous configuration running
+        // and say what was rejected.
+        logger.warn(
+          `dsh-healer: ignoring an invalid live settings update (${
+            error instanceof Error ? error.message : String(error)
+          }); the previous configuration stays in effect`,
         );
-        if (bootedOff && next.mode !== 'off') {
-          logger.warn(
-            'dsh-healer: this host booted with mode "off", so no seam patch exists to arm; ' +
-              'restart DSH with a mode that recovers to apply the new setting',
-          );
-        }
-      },
-    );
+        return;
+      }
+      liveConfig = next;
+      liveOptions.rules = next.rules;
+      if (!bootedOff) handle.setMode?.(next.mode);
+      // The cause-level patch follows the mode too: `off` and `check` must stop
+      // dropping blocks, and a switch back must resume. It is independent of the
+      // seam, so it is synced even when the host booted with `mode: off`.
+      syncAssembler(next.mode);
+      logger.info(
+        `dsh-healer: settings reloaded (mode=${
+          bootedOff ? 'off' : next.mode
+        }, rules=${enabledRuleIds(DEFAULT_RULES, liveOptions).join(', ') || 'none'})`,
+      );
+      if (bootedOff && next.mode !== 'off') {
+        logger.warn(
+          'dsh-healer: this host booted with mode "off", so no seam patch exists to arm; ' +
+            'restart DSH with a mode that recovers to apply the new setting',
+        );
+      }
+    });
   }
 
   const patchDisposer = toDisposer(handle);

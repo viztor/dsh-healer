@@ -1198,3 +1198,48 @@ describe('apply · a refusing command registry', () => {
     disposer();
   });
 });
+
+describe('apply · a host that refuses listeners', () => {
+  it('warns instead of failing, and keeps the patches installed', async () => {
+    // The seam and the assembler patch are already installed when the hooks are
+    // registered. A host that refuses a listener must not leave them leaked for a
+    // plugin it reported as failed.
+    class FakeRuntime {
+      streamWithRegistration(options: unknown): unknown {
+        return options;
+      }
+    }
+    const runtime = new FakeRuntime();
+    const warn: string[] = [];
+    const assembler = fakeAssemblerPrototype();
+    const ctx = {
+      get: (name: string) => (name === 'llm' ? runtime : undefined),
+      logger: { info: () => {}, warn: (m: string) => warn.push(m) },
+      on: () => {
+        throw new Error('no listeners');
+      },
+      inject: () => {},
+    };
+
+    const disposer = await apply(
+      ctx,
+      {},
+      {
+        markers: fakeMarkers(),
+        assemblerPrototype: assembler,
+      },
+    );
+
+    assert.equal(
+      warn.filter((line) => line.includes('could not subscribe')).length,
+      3,
+      `expected three warnings, got ${JSON.stringify(warn)}`,
+    );
+    assert.notEqual(
+      (assembler as Record<symbol, unknown>)[ASSEMBLER_PATCH_MARKER],
+      undefined,
+      'the cause-level patch must survive a refused listener',
+    );
+    disposer();
+  });
+});

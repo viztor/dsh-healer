@@ -632,6 +632,14 @@ const MUTATIONS: readonly Mutation[] = [
       "      kind: 'success',\n      text:\n        `✗ ${bi('修复失败', 'repair failed')}\\n` +",
     caughtBy: 'executeHealCommand: /heal reports a repair failure instead of throwing',
   },
+  {
+    name: 'apply: let a refused listener take the patches down',
+    file: 'src/index.ts',
+    find: '        }); that path is inactive`,\n      );\n      return undefined;',
+    replace: '        }); that path is inactive`,\n      );\n      throw error;',
+    caughtBy:
+      'apply · a host that refuses listeners: warns instead of failing, and keeps the patches installed',
+  },
 ];
 
 /**
