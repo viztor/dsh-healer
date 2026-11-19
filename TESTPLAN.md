@@ -4,7 +4,7 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 760 tests (758 passing, 2 skipped), 70/70 mutations caught, upstream
+**Headline: 763 tests (761 passing, 2 skipped), 71/71 mutations caught, upstream
 fix verified against the real harness.** The line and branch figures in §1 were
 measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
 needs `@vitest/coverage-v8`, which is not a dependency of this package).
@@ -43,7 +43,7 @@ most here.
 | `src/rules/*`            | 100.00    | 100.00    | 100.00    | —                               |
 | **all**                  | **99.44** | **96.39** | **96.63** |                                 |
 
-### 2.2 Mutation testing — 70/70 caught
+### 2.2 Mutation testing — 71/71 caught
 
 `node scripts/mutate.ts` breaks one invariant at a time in a throwaway copy and
 asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.ts --list` prints
@@ -53,7 +53,7 @@ documents carried three different stale numbers when this was added — 26, 39 a
 for a gate with 46 — because a number in prose is only updated by someone who reads
 it as a number.
 
-The 70 mutants cover:
+The 71 mutants cover:
 
 - **Identity**: returning a copy instead of the input reference; cloning on the
   clean path.

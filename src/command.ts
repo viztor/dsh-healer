@@ -582,8 +582,14 @@ export function executeHealCommand(
       diagnostics.projection === undefined
         ? capability(undefined)
         : capability(diagnostics.projection);
+    // Every layer that can be reported must be live. `undefined` means the host
+    // could not report it, which is not a failure; `false` is.
     const healthy =
-      diagnostics.patched && diagnostics.reactiveHook && diagnostics.projection !== false;
+      diagnostics.patched &&
+      diagnostics.reactiveHook &&
+      diagnostics.projection !== false &&
+      diagnostics.assembler !== false &&
+      diagnostics.projectionHook !== false;
     return {
       kind: healthy ? 'success' : 'error',
       text:

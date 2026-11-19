@@ -461,6 +461,8 @@ describe('executeHealCommand · doctor', () => {
       patched: boolean;
       reactiveHook: boolean;
       projection: boolean | undefined;
+      assembler: boolean | undefined;
+      projectionHook: boolean | undefined;
     }> = {},
   ): CommandController {
     const state = {
@@ -468,6 +470,8 @@ describe('executeHealCommand · doctor', () => {
       patched: overrides.patched ?? true,
       reactiveHook: overrides.reactiveHook ?? true,
       projection: 'projection' in overrides ? overrides.projection : true,
+      assembler: 'assembler' in overrides ? overrides.assembler : true,
+      projectionHook: 'projectionHook' in overrides ? overrides.projectionHook : true,
     };
     return {
       getMode: () => state.mode,
@@ -481,6 +485,8 @@ describe('executeHealCommand · doctor', () => {
         patched: state.patched,
         reactiveHook: state.reactiveHook,
         projection: state.projection,
+        assembler: state.assembler,
+        projectionHook: state.projectionHook,
       }),
     };
   }
@@ -511,6 +517,35 @@ describe('executeHealCommand · doctor', () => {
     );
     assert.equal(outcome.kind, 'error');
     assert.match(outcome.text, /session projection = MISSING/);
+  });
+
+  it('fails loudly when the cause-level patch is missing', () => {
+    const outcome = executeHealCommand(
+      { rawInput: 'doctor' },
+      diagnosingController({ assembler: false }),
+    );
+    assert.equal(outcome.kind, 'error');
+    assert.match(outcome.text, /assembler = MISSING/);
+    assert.match(outcome.text, /接线不完整/);
+  });
+
+  it('fails loudly when the projection hook is missing', () => {
+    const outcome = executeHealCommand(
+      { rawInput: 'doctor' },
+      diagnosingController({ projectionHook: false }),
+    );
+    assert.equal(outcome.kind, 'error');
+    assert.match(outcome.text, /projection hook = MISSING/);
+  });
+
+  it('does not count an unreported layer against the plugin', () => {
+    const outcome = executeHealCommand(
+      { rawInput: 'doctor' },
+      diagnosingController({ assembler: undefined, projectionHook: undefined }),
+    );
+    assert.equal(outcome.kind, 'success');
+    assert.match(outcome.text, /assembler = —/);
+    assert.match(outcome.text, /projection hook = —/);
   });
 
   it('does not count an absent session against the plugin', () => {

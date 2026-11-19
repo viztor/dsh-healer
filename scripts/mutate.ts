@@ -640,6 +640,13 @@ const MUTATIONS: readonly Mutation[] = [
     caughtBy:
       'apply · a host that refuses listeners: warns instead of failing, and keeps the patches installed',
   },
+  {
+    name: 'command: ignore a missing assembler patch in the doctor',
+    file: 'src/command.ts',
+    find: '      diagnostics.assembler !== false &&\n      diagnostics.projectionHook !== false;',
+    replace: '      true &&\n      diagnostics.projectionHook !== false;',
+    caughtBy: 'executeHealCommand · doctor: fails loudly when the cause-level patch is missing',
+  },
 ];
 
 /**
