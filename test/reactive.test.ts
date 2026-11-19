@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'vite-plus/test';
 
 import { apply } from '../src/index.ts';
+import { ASSEMBLER_PATCH_MARKER } from '../src/assembler.ts';
 import type { AssemblerTarget } from '../src/assembler.ts';
 import { PATCH_MARKER } from '../src/patch.ts';
 import type { MarkerPort } from '../src/patch.ts';
@@ -183,20 +184,32 @@ function payload(sessionValue: unknown, failure: unknown = { status: 400 }, abor
 const next = async (): Promise<unknown> => 'next';
 
 describe('apply · wiring', () => {
-  it('installs the seam patch, registers /heal, and subscribes to the error waterfall', async () => {
+  it('installs the seam patch, the assembler patch, /heal, and the hooks', async () => {
     const host = createHost();
+    const assembler = fakeAssemblerPrototype();
     const disposer = await apply(
       host.ctx,
       { mode: 'fail-safe' },
-      { markers: fakeMarkers(), assemblerPrototype: fakeAssemblerPrototype() },
+      { markers: fakeMarkers(), assemblerPrototype: assembler },
     );
 
     assert.equal((host.prototype as Record<symbol, unknown>)[PATCH_MARKER] !== undefined, true);
+    assert.equal(
+      (assembler as Record<symbol, unknown>)[ASSEMBLER_PATCH_MARKER] !== undefined,
+      true,
+      'the cause-level patch must be installed',
+    );
     assert.deepEqual(host.registeredCommands, ['heal']);
     assert.equal(host.listeners.length, 1);
+    assert.equal(host.preStepListeners.length, 1);
 
     disposer();
     assert.equal((host.prototype as Record<symbol, unknown>)[PATCH_MARKER], undefined);
+    assert.equal(
+      (assembler as Record<symbol, unknown>)[ASSEMBLER_PATCH_MARKER],
+      undefined,
+      'dispose must remove the assembler patch',
+    );
   });
 
   it('warns loudly instead of failing silently when the host has no event bus', async () => {
@@ -1002,6 +1015,186 @@ describe('apply · proactive projection', () => {
     const afterFirst = fake.projected.size;
     await host.preStepListeners[0]!(preStep(fake.value), next);
     assert.equal(fake.projected.size, afterFirst);
+    disposer();
+  });
+
+  it('never breaks the step when the projection pass throws', async () => {
+    // A repair plugin must never be the thing that breaks a request. A rule that
+    // throws on a shape it was not written against would otherwise propagate
+    // into `agent/pre-step` and fail the step.
+    const host = createHost();
+    const disposer = await apply(
+      host.ctx,
+      { mode: 'heal' },
+      { markers: fakeMarkers(), assemblerPrototype: fakeAssemblerPrototype() },
+    );
+    const throwing = {
+      set() {
+        throw new Error('boom');
+      },
+      get() {
+        return undefined;
+      },
+    };
+    const fake = {
+      surface: { nodes: [10] },
+      surfaceManager: { _state: { projectedMessages: throwing, contentGeneration: 0 } },
+      deriveMessages: () => defective(),
+    };
+
+    assert.equal(await host.preStepListeners[0]!(preStep(fake), next), 'next');
+    assert.equal(
+      host.warn.some((line) => line.includes('the projection pass threw')),
+      true,
+      `expected a warning, got ${JSON.stringify(host.warn)}`,
+    );
+    disposer();
+  });
+
+  it('reports a whole-message drop it cannot project', async () => {
+    // `orphan-tool-result` drops the result whose call `tool-call-name` removed.
+    // The projection map can replace content but cannot remove a message, so the
+    // drop is reported rather than silently treated as repaired.
+    const host = createHost();
+    const disposer = await apply(
+      host.ctx,
+      { mode: 'heal' },
+      { markers: fakeMarkers(), assemblerPrototype: fakeAssemblerPrototype() },
+    );
+    const fake = session(
+      [
+        message('assistant', [{ type: 'tool-call', id: 'call-1', name: '', arguments: '{}' }]),
+        message('tool', [], 'call-1'),
+      ],
+      [10, 11],
+    );
+
+    assert.equal(await host.preStepListeners[0]!(preStep(fake.value), next), 'next');
+    assert.equal(
+      host.warn.some((line) => line.includes('cannot be projected')),
+      true,
+      `expected an unprojectable warning, got ${JSON.stringify(host.warn)}`,
+    );
+    disposer();
+  });
+});
+
+describe('apply · the cause-level patch follows the mode', () => {
+  /** A raw config whose mode is a volatile ref, as the host supplies it. */
+  function volatileConfig(state: { mode: string }) {
+    return {
+      get mode() {
+        return { get: () => state.mode };
+      },
+    };
+  }
+
+  const marker = (target: AssemblerTarget) =>
+    (target as Record<symbol, unknown>)[ASSEMBLER_PATCH_MARKER];
+
+  it('installs on heal, removes on off, and reinstalls on heal', async () => {
+    // The patch drops blocks, which is a repair. A mode switch to `off` must stop
+    // it, and a switch back must resume — otherwise the patch outlives the mode
+    // that justified it.
+    const host = createHost();
+    const assembler = fakeAssemblerPrototype();
+    const state = { mode: 'heal' };
+    const disposer = await apply(host.ctx, volatileConfig(state), {
+      markers: fakeMarkers(),
+      assemblerPrototype: assembler,
+    });
+
+    assert.notEqual(marker(assembler), undefined, 'heal mode installs the patch');
+
+    state.mode = 'off';
+    host.volatileListeners[0]!();
+    assert.equal(marker(assembler), undefined, 'off mode removes it');
+
+    state.mode = 'heal';
+    host.volatileListeners[0]!();
+    assert.notEqual(marker(assembler), undefined, 'heal mode reinstalls it');
+
+    disposer();
+    assert.equal(marker(assembler), undefined, 'dispose removes it');
+  });
+
+  it('does not install in check mode, which is audit-only', async () => {
+    const host = createHost();
+    const assembler = fakeAssemblerPrototype();
+    const disposer = await apply(
+      host.ctx,
+      { mode: 'check' },
+      {
+        markers: fakeMarkers(),
+        assemblerPrototype: assembler,
+      },
+    );
+    assert.equal(marker(assembler), undefined);
+    disposer();
+  });
+
+  it('does not install in off mode', async () => {
+    const host = createHost();
+    const assembler = fakeAssemblerPrototype();
+    const disposer = await apply(
+      host.ctx,
+      { mode: 'off' },
+      {
+        markers: fakeMarkers(),
+        assemblerPrototype: assembler,
+      },
+    );
+    assert.equal(marker(assembler), undefined);
+    disposer();
+  });
+});
+
+describe('apply · a refusing command registry', () => {
+  it('warns instead of failing, and keeps the patches installed', async () => {
+    // `/heal` is a convenience, not a repair path. A registry that refuses the
+    // command must not take the patches down with it.
+    class FakeRuntime {
+      streamWithRegistration(options: unknown): unknown {
+        return options;
+      }
+    }
+    const runtime = new FakeRuntime();
+    const warn: string[] = [];
+    const assembler = fakeAssemblerPrototype();
+    const ctx = {
+      get: (name: string) => (name === 'llm' ? runtime : undefined),
+      logger: { info: () => {}, warn: (m: string) => warn.push(m) },
+      on: () => () => {},
+      inject: (_deps: string[], callback: (context: unknown) => void) => {
+        callback({
+          commands: {
+            register() {
+              throw new Error('registry refused');
+            },
+          },
+        });
+      },
+    };
+
+    const disposer = await apply(
+      ctx,
+      {},
+      {
+        markers: fakeMarkers(),
+        assemblerPrototype: assembler,
+      },
+    );
+
+    assert.equal(
+      warn.some((line) => line.includes('could not register /heal')),
+      true,
+      `expected a warning, got ${JSON.stringify(warn)}`,
+    );
+    assert.notEqual(
+      (assembler as Record<symbol, unknown>)[ASSEMBLER_PATCH_MARKER],
+      undefined,
+      'the cause-level patch must survive a refused command',
+    );
     disposer();
   });
 });

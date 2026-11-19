@@ -657,7 +657,22 @@ export function executeHealCommand(
   // projection alone is enough to clean the next request; arming proactive
   // repair stays explicit, in `/heal auto on`.
   const healOptions = controller.healOptions?.();
-  const repair = repairSessionSurface(session, healOptions);
+  let repair: SurfaceRepair;
+  try {
+    repair = repairSessionSurface(session, healOptions);
+  } catch (error) {
+    // A healer defect must not turn `/heal` into a thrown command: the operator
+    // asked for a report, and a report is what they should get.
+    return {
+      kind: 'error',
+      text:
+        `✗ ${bi('修复失败', 'repair failed')}\n` +
+        fact(
+          `投影修复抛出异常：${error instanceof Error ? error.message : String(error)}`,
+          `the projection pass threw: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+    };
+  }
   // Proactive mode is only honest when the seam wrapper exists. A `mode: off`
   // boot installs none, so a future `auto on` would advertise a repair path that
   // no request will ever take.

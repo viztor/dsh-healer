@@ -151,6 +151,22 @@ describe('assembleWithDrop', () => {
     const result = assembleWithDrop(assembler);
     assert.deepEqual(result.replay, envelope);
   });
+
+  it('falls back to the original when the assembler shape is unrecognised', () => {
+    // The patch reads private fields. If the class changes shape, a degraded
+    // cause fix beats a broken assembly.
+    const sentinel = { blocks: [{ type: 'text', text: 'original' }], replay: undefined };
+    const malformed = { order: 'not-an-array' } as unknown as AssemblerLike;
+    assert.deepEqual(
+      assembleWithDrop(malformed, () => sentinel),
+      sentinel,
+    );
+  });
+
+  it('throws when the shape is unrecognised and there is no fallback', () => {
+    const malformed = { order: 'not-an-array' } as unknown as AssemblerLike;
+    assert.throws(() => assembleWithDrop(malformed), /internals do not match/);
+  });
 });
 
 describe('installAssemblerPatch', () => {

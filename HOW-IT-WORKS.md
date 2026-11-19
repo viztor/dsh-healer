@@ -811,8 +811,12 @@ instead of the fixture they describe.
 | Config names an unknown rule id            | throw `ConfigError` before installing                               | A typo must not silently disable a protection.                                      |
 | `BlockAssembler` not exported              | warn, keep the seam patch                                           | The cause fix is unavailable; the symptom repair still works.                       |
 | Assembler patch throws                     | warn, keep the seam patch                                           | Same: a degraded layer must not take the others down.                               |
+| Assembler internals changed shape          | fall back to the original `assembled()`                             | A degraded cause fix beats a broken assembly.                                       |
 | `agent/pre-step` carries no session        | skip the projection pass                                            | Nothing to repair; the seam still covers the request.                               |
 | Step is aborted                            | skip the projection pass                                            | A cancelled step must not mutate the session.                                       |
+| The projection pass throws                 | warn, continue the step                                             | A repair plugin must never be the thing that breaks a request.                      |
+| The command registry refuses `/heal`       | warn, keep every patch                                              | `/heal` is a convenience, not a repair path.                                        |
+| `/heal`'s repair pass throws               | return an `error` outcome                                           | The operator asked for a report; a report is what they get.                         |
 | A rule throws                              | propagates                                                          | A half-repaired request is worse than a loud failure.                               |
 | A rule returns garbage                     | the engine overwrites coordinates; unknown shapes yield `undefined` | A rule must survive a vocabulary it was not written against.                        |
 | `options.messages` is not an array         | pass through untouched, consult no rule                             | The plugin must never be the thing that breaks a request.                           |
@@ -842,4 +846,4 @@ instead of the fixture they describe.
 | §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
 | §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
 | §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
-| Every invariant above        | `scripts/mutate.ts` — 54 mutants, each must be caught                                      |
+| Every invariant above        | `scripts/mutate.ts` — 69 mutants, each must be caught                                      |

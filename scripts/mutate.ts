@@ -521,6 +521,117 @@ const MUTATIONS: readonly Mutation[] = [
     replace: '    if (false) continue;',
     caughtBy: 'audit-invariants: does not count a result with no reference at all',
   },
+  {
+    name: 'assembler: keep an unnamed tool call',
+    file: 'src/assembler.ts',
+    find: "  return typeof name !== 'string' || name.trim().length === 0;",
+    replace: '  return false;',
+    caughtBy: 'assembler: rejects a tool call with an empty name',
+  },
+  {
+    name: 'assembler: drop a named tool call',
+    file: 'src/assembler.ts',
+    find: "  return typeof name !== 'string' || name.trim().length === 0;",
+    replace: '  return true;',
+    caughtBy: 'assembler: accepts a named tool call',
+  },
+  {
+    name: 'assembler: ignore the max-tokens filter',
+    file: 'src/assembler.ts',
+    find: "    assembler.finish.kind === 'max-tokens'",
+    replace: '    false',
+    caughtBy: 'assembler: still applies the max-tokens tool-call filter',
+  },
+  {
+    name: 'assembler: leave the replay envelope unpruned',
+    file: 'src/assembler.ts',
+    find: '    replay: keep.every(Boolean)',
+    replace: '    replay: true',
+    caughtBy: 'assembler: prunes the replay envelope in step with the dropped block',
+  },
+  {
+    name: 'assembler: wrap an already-patched prototype',
+    file: 'src/assembler.ts',
+    find: '  if (existing !== undefined) return existing;',
+    replace: '  if (false) return existing;',
+    caughtBy: 'assembler: is idempotent: a second install returns the same handle and wraps once',
+  },
+  {
+    name: 'assembler: never restore the original on dispose',
+    file: 'src/assembler.ts',
+    find: '      if (target.assembled === patched) target.assembled = original;',
+    replace: '      if (false) target.assembled = original;',
+    caughtBy: 'assembler: installs, drops an unnamed call, and restores the original on dispose',
+  },
+  {
+    name: 'projection: repair in fail-safe mode',
+    file: 'src/index.ts',
+    find: "        if (controller.getMode() !== 'heal') return next();",
+    replace: '        if (false) return next();',
+    caughtBy:
+      'apply · proactive projection: does nothing in mode: fail-safe, which is reactive by contract',
+  },
+  {
+    name: 'projection: repair an aborted step',
+    file: 'src/index.ts',
+    find: "        if (signal?.aborted) return next();\n        if (controller.getMode() !== 'heal') return next();",
+    replace:
+      "        if (false) return next();\n        if (controller.getMode() !== 'heal') return next();",
+    caughtBy: 'apply · proactive projection: skips an aborted step',
+  },
+  {
+    name: 'projection: let a throwing pass break the step',
+    file: 'src/index.ts',
+    find: '      }); the history is left unchanged`,\n    );\n    return undefined;',
+    replace: '      }); the history is left unchanged`,\n    );\n    throw error;',
+    caughtBy: 'apply · proactive projection: never breaks the step when the projection pass throws',
+  },
+  {
+    name: 'projection: swallow an unprojectable drop',
+    file: 'src/index.ts',
+    find: '  if (repair.unprojectable > 0) {',
+    replace: '  if (false) {',
+    caughtBy: 'apply · proactive projection: reports a whole-message drop it cannot project',
+  },
+  {
+    name: 'apply: skip the assembler patch',
+    file: 'src/index.ts',
+    find: "  const wantsAssembler = (mode: HealMode): boolean => mode !== 'off' && mode !== 'check';",
+    replace: '  const wantsAssembler = (_mode: HealMode): boolean => false;',
+    caughtBy: 'apply · wiring: installs the seam patch, the assembler patch, /heal, and the hooks',
+  },
+  {
+    name: 'apply: never remove the assembler patch on a mode change',
+    file: 'src/index.ts',
+    find: '      assemblerHandle.dispose();\n      assemblerHandle = undefined;',
+    replace: '      assemblerHandle = undefined;',
+    caughtBy:
+      'apply · the cause-level patch follows the mode: installs on heal, removes on off, and reinstalls on heal',
+  },
+  {
+    name: 'assembler: throw instead of falling back on an unknown shape',
+    file: 'src/assembler.ts',
+    find: '    if (fallback !== undefined) return fallback.call(assembler);',
+    replace: '    if (false) return fallback.call(assembler);',
+    caughtBy:
+      'assembleWithDrop: falls back to the original when the assembler shape is unrecognised',
+  },
+  {
+    name: 'apply: let a refused command take the patches down',
+    file: 'src/index.ts',
+    find: '          }); automatic recovery is unaffected`,\n        );',
+    replace: '          }); automatic recovery is unaffected`,\n        );\n        throw error;',
+    caughtBy:
+      'apply · a refusing command registry: warns instead of failing, and keeps the patches installed',
+  },
+  {
+    name: 'command: report a repair failure as success',
+    file: 'src/command.ts',
+    find: "      kind: 'error',\n      text:\n        `✗ ${bi('修复失败', 'repair failed')}\\n` +",
+    replace:
+      "      kind: 'success',\n      text:\n        `✗ ${bi('修复失败', 'repair failed')}\\n` +",
+    caughtBy: 'executeHealCommand: /heal reports a repair failure instead of throwing',
+  },
 ];
 
 /**

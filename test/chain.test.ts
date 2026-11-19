@@ -4,6 +4,7 @@
  * Every other test covers one link:
  *
  *   - `upstream-assembler.test.ts` — the assembler fabricates the bad block,
+ *   - `assembler.test.ts`         — the patch stops it fabricating (step 0),
  *   - `replay.test.ts`            — the healer removes a bad block from a fixture,
  *   - `integration.test.ts`       — the seam hands the healed request to an adapter.
  *
@@ -113,6 +114,29 @@ describe(
   'causal chain: raw stream -> assembler -> healer -> valid request',
   { skip: assemblerModule === undefined },
   () => {
+    it('step 0: the patched assembler never fabricates the block at all', async () => {
+      // The cause fix (D-22). With the patch installed the incident's exact
+      // chunk sequence produces no tool call, so the poison is never written and
+      // the cascade that needs a whole-message drop never starts.
+      const { installAssemblerPatch } = await import('../src/assembler.ts');
+      const handle = installAssemblerPatch(assemblerModule!.BlockAssembler.prototype);
+      try {
+        const message = feedIncidentStream().message({
+          provider: 'antigravity',
+          model: 'gemini-3.8-flash-high',
+        });
+        assert.equal(toolCalls([message]).length, 0, 'the fabricated call never exists');
+        assertProviderValid([message], 'patched assembler');
+        assert.equal(
+          message.content.length,
+          2,
+          'reasoning and text survive; only the call is gone',
+        );
+      } finally {
+        handle.dispose();
+      }
+    });
+
     it('step 1: the real assembler fabricates the poisoned block from a bare block-start', () => {
       const blocks = feedIncidentStream().blocks();
       const calls = blocks.filter(

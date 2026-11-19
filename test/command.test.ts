@@ -275,6 +275,47 @@ describe('executeHealCommand', () => {
     assert.equal(projected.has(100), true);
     assert.equal(session.surfaceManager._state.contentGeneration, 2);
   });
+
+  it('/heal reports a repair failure instead of throwing', () => {
+    // The operator asked for a report; a healer defect must not turn the command
+    // into a thrown error.
+    const controller = createMockController('fail-safe');
+    const invocation: CommandInvocationLike = {
+      rawInput: '',
+      agent: {
+        session: {
+          seq: 1,
+          eventAt: () => ({
+            data: {
+              message: {
+                role: 'assistant',
+                content: [{ type: 'tool-call', id: 'call-1', name: '', arguments: '{}' }],
+              },
+            },
+          }),
+          surface: { nodes: [0] },
+          surfaceManager: {
+            _state: {
+              projectedMessages: {
+                set() {
+                  throw new Error('boom');
+                },
+                get() {
+                  return undefined;
+                },
+              } as unknown as Map<number, unknown>,
+              contentGeneration: 0,
+            },
+          },
+        },
+      },
+    };
+
+    const outcome = executeHealCommand(invocation, controller);
+    assert.equal(outcome.kind, 'error');
+    assert.match(outcome.text, /repair failed/);
+    assert.match(outcome.text, /boom/);
+  });
 });
 
 describe('repairSessionSurface', () => {

@@ -12,7 +12,7 @@
 import { Config, ConfigError, healerOptions, resolveConfig } from './config.ts';
 import type { HealConfig, HealMode } from './config.ts';
 import { registerHealCommand, repairSessionSurface, projectionAvailable } from './command.ts';
-import type { CommandController, CommandsRegistryLike } from './command.ts';
+import type { CommandController, CommandsRegistryLike, SurfaceRepair } from './command.ts';
 import { installAssemblerPatch } from './assembler.ts';
 import type { AssemblerPatchHandle, AssemblerTarget } from './assembler.ts';
 import { createHealer, enabledRuleIds, unknownRuleIds } from './engine.ts';
@@ -185,6 +185,73 @@ function report(
           `: ${finding.reason}`,
       );
     }
+  }
+}
+
+/**
+ * Report what a projection pass did, and what it could not do.
+ *
+ * Both repair paths — the proactive `agent/pre-step` hook and the reactive
+ * `agent/request-error` hook — share this, so a repair the projection map cannot
+ * express is reported the same way on both. Silently dropping it would make the
+ * plugin look healthy while the history stayed poisoned.
+ *
+ * @param repair - the pass result.
+ * @param logger - the host's logger.
+ * @param where - a short label naming the caller, for the log line.
+ */
+function reportSurfaceRepair(repair: SurfaceRepair, logger: LoggerLike, where: string): void {
+  if (repair.unaligned > 0) {
+    logger.warn(
+      `dsh-healer: ${where}: ${repair.unaligned} repair(s) could not be aligned with the session ` +
+        'surface and were not written; the history is left unchanged rather than written ' +
+        'onto the wrong sequence',
+    );
+  }
+  if (repair.unprojectable > 0) {
+    logger.warn(
+      `dsh-healer: ${where}: ${repair.unprojectable} defective message(s) cannot be projected in ` +
+        'memory (a whole-message drop needs a surface rewrite, which this plugin does not ' +
+        'perform), so history is only partially repaired',
+    );
+  }
+  if (repair.projected > 0) {
+    logger.info(
+      `dsh-healer: ${where}: projected ${repair.projected} repaired message(s) in memory`,
+    );
+  }
+}
+
+/**
+ * Run a projection pass, never letting a healer defect break the host.
+ *
+ * `repairSessionSurface` is defensive, but it runs the rule pipeline over a live
+ * session: a rule that throws on a shape it was not written against would
+ * otherwise propagate into `agent/pre-step` and fail the step. A repair plugin
+ * must never be the thing that breaks a request, so a throw is reported and the
+ * pass is treated as "nothing to repair".
+ *
+ * @param session - the live session.
+ * @param options - the resolved rule configuration.
+ * @param logger - the host's logger.
+ * @param where - a short label naming the caller, for the log line.
+ * @returns the pass result, or `undefined` when the pass threw.
+ */
+function safeRepair(
+  session: unknown,
+  options: HealerOptions,
+  logger: LoggerLike,
+  where: string,
+): SurfaceRepair | undefined {
+  try {
+    return repairSessionSurface(session, options);
+  } catch (error) {
+    logger.warn(
+      `dsh-healer: ${where}: the projection pass threw (${
+        error instanceof Error ? error.message : String(error)
+      }); the history is left unchanged`,
+    );
+    return undefined;
   }
 }
 
@@ -407,21 +474,21 @@ export async function apply(
   // never needs a repair, and the cascade that follows it (a stranded tool
   // result needing a whole-message drop) never starts.
   //
-  // It is installed in every mode that heals. `check` is audit-only, so it is
-  // skipped there: dropping a block is a repair, and the one mode an operator
-  // picks to *look* must not mutate anything.
-  let assemblerHandle: AssemblerPatchHandle | undefined;
-  if (liveConfig.mode !== 'off' && liveConfig.mode !== 'check') {
+  // The target is resolved once, at boot, because `loadLlmModule` is async and
+  // the live-settings handler is not. Whether the patch is *installed* follows
+  // the mode: `check` is audit-only and `off` is disabled, so neither may drop a
+  // block — dropping one is a repair, and the one mode an operator picks to
+  // *look* must not mutate anything.
+  let assemblerTarget: AssemblerTarget | undefined;
+  if (liveConfig.mode !== 'off') {
     if (deps.assemblerPrototype !== undefined) {
-      assemblerHandle = installAssemblerPatch(deps.assemblerPrototype);
+      assemblerTarget = deps.assemblerPrototype;
     } else {
       try {
         const loaded = await loadLlmModule();
         const BlockAssembler: unknown = loaded.BlockAssembler;
         if (typeof BlockAssembler === 'function') {
-          assemblerHandle = installAssemblerPatch(
-            (BlockAssembler as { prototype: AssemblerTarget }).prototype,
-          );
+          assemblerTarget = (BlockAssembler as { prototype: AssemblerTarget }).prototype;
         } else {
           logger.warn(
             'dsh-healer: the resolved @deepseek-ai/dsh-llm does not export BlockAssembler, so the ' +
@@ -430,13 +497,44 @@ export async function apply(
         }
       } catch (error) {
         logger.warn(
+          `dsh-healer: could not resolve BlockAssembler (${
+            error instanceof Error ? error.message : String(error)
+          }); the cause-level patch was not installed and the seam patch still repairs the outbound request`,
+        );
+      }
+    }
+  }
+
+  let assemblerHandle: AssemblerPatchHandle | undefined;
+
+  /** Whether a mode wants the cause-level patch installed. */
+  const wantsAssembler = (mode: HealMode): boolean => mode !== 'off' && mode !== 'check';
+
+  /**
+   * Install or remove the cause-level patch so it matches `mode`.
+   *
+   * Called at boot and again on every live settings change: a mode switch to
+   * `off` or `check` must stop dropping blocks, and a switch back must resume.
+   * Without this the patch outlived the mode that justified it.
+   */
+  const syncAssembler = (mode: HealMode): void => {
+    if (wantsAssembler(mode) && assemblerHandle === undefined && assemblerTarget !== undefined) {
+      try {
+        assemblerHandle = installAssemblerPatch(assemblerTarget);
+      } catch (error) {
+        logger.warn(
           `dsh-healer: could not install the assembler patch (${
             error instanceof Error ? error.message : String(error)
           }); the seam patch still repairs the outbound request`,
         );
       }
+    } else if (!wantsAssembler(mode) && assemblerHandle !== undefined) {
+      assemblerHandle.dispose();
+      assemblerHandle = undefined;
     }
-  }
+  };
+
+  syncAssembler(liveConfig.mode);
 
   // Live wiring, for `/heal doctor`. Each flag records a step that `apply` can
   // *fail to reach* without throwing — no event bus, or a `mode: off` boot — so a
@@ -488,8 +586,18 @@ export async function apply(
   let unregisterCommand: (() => void) | void;
   const tryRegister = (registry: unknown) => {
     if (registry && typeof (registry as { register?: unknown }).register === 'function') {
-      unregisterCommand =
-        registerHealCommand(registry as CommandsRegistryLike, controller) ?? undefined;
+      try {
+        unregisterCommand =
+          registerHealCommand(registry as CommandsRegistryLike, controller) ?? undefined;
+      } catch (error) {
+        // `/heal` is a convenience, not a repair path. A registry that refuses
+        // the command must not take the patches down with it.
+        logger.warn(
+          `dsh-healer: could not register /heal (${
+            error instanceof Error ? error.message : String(error)
+          }); automatic recovery is unaffected`,
+        );
+      }
     }
   };
 
@@ -534,31 +642,14 @@ export async function apply(
         const session = agent?.session;
         if (session === undefined) return next();
 
-        const repair = repairSessionSurface(session, liveOptions);
+        const repair = safeRepair(session, liveOptions, logger, 'post-failure hook');
+        if (repair === undefined) return next();
+        reportSurfaceRepair(repair, logger, 'post-failure hook');
         // A whole-message drop is not expressible in the projection map, so it is
         // reported rather than retried: a pass that projected nothing would
         // re-send a byte-identical request and be rejected identically. Retrying
         // is only useful once a repaired message actually reaches the provider.
-        if (repair.unaligned > 0) {
-          logger.warn(
-            `dsh-healer: ${repair.unaligned} repair(s) could not be aligned with the session ` +
-              'surface and were not written; the history is left unchanged rather than written ' +
-              'onto the wrong sequence',
-          );
-        }
-        if (repair.unprojectable > 0) {
-          logger.warn(
-            `dsh-healer: ${repair.unprojectable} defective message(s) cannot be projected in ` +
-              'memory (a whole-message drop needs a surface rewrite, which this plugin does not ' +
-              'perform), so history is only partially repaired',
-          );
-        }
         if (repair.projected === 0) return next();
-
-        logger.info(
-          `dsh-healer: post-failure hook projected ${repair.projected} repaired message(s) in ` +
-            'memory; retrying',
-        );
         return { kind: 'retry' };
       },
     );
@@ -597,12 +688,8 @@ export async function apply(
         const session = agent?.session;
         if (session === undefined) return next();
 
-        const repair = repairSessionSurface(session, liveOptions);
-        if (repair.projected > 0) {
-          logger.info(
-            `dsh-healer: pre-step projected ${repair.projected} repaired message(s) in memory`,
-          );
-        }
+        const repair = safeRepair(session, liveOptions, logger, 'pre-step hook');
+        if (repair !== undefined) reportSurfaceRepair(repair, logger, 'pre-step hook');
         return next();
       },
     );
@@ -645,6 +732,10 @@ export async function apply(
         liveConfig = next;
         liveOptions.rules = next.rules;
         if (!bootedOff) handle.setMode?.(next.mode);
+        // The cause-level patch follows the mode too: `off` and `check` must stop
+        // dropping blocks, and a switch back must resume. It is independent of the
+        // seam, so it is synced even when the host booted with `mode: off`.
+        syncAssembler(next.mode);
         logger.info(
           `dsh-healer: settings reloaded (mode=${
             bootedOff ? 'off' : next.mode

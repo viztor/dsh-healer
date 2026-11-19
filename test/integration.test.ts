@@ -434,6 +434,66 @@ describe.skipIf(harness === undefined)('assembler patch · real BlockAssembler',
     }
   });
 
+  it('produces byte-identical output for a clean stream', async () => {
+    // The patch reimplements `assembled()`, so a stream with nothing to drop must
+    // come out exactly as the original produced it — otherwise the patch has
+    // changed assembly for every message in the host.
+    const { installAssemblerPatch } = await import('../src/assembler.ts');
+    const build = () => {
+      const assembler = new harness!.BlockAssembler();
+      assembler.push({ type: 'block-start', index: 0, blockType: 'text' });
+      assembler.push({ type: 'text-delta', index: 0, text: 'hi' });
+      assembler.push({ type: 'block-end', index: 0, block: { type: 'text', text: 'hi' } });
+      assembler.push({ type: 'block-start', index: 1, blockType: 'tool-call' });
+      assembler.push({
+        type: 'tool-call-delta',
+        index: 1,
+        id: 'call_ok',
+        name: 'bash',
+        argumentsDelta: '{}',
+      });
+      assembler.push({ type: 'finish', reason: { kind: 'stop' } });
+      return assembler;
+    };
+
+    const before = build().blocks();
+    const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);
+    try {
+      assert.deepEqual(build().blocks(), before, 'a clean stream must be unchanged');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('matches the original on a max-tokens stream', async () => {
+    // The other branch the patch reimplements: max-token truncation already drops
+    // tool calls, and the patch must compose with it rather than replace it.
+    const { installAssemblerPatch } = await import('../src/assembler.ts');
+    const build = () => {
+      const assembler = new harness!.BlockAssembler();
+      assembler.push({ type: 'block-start', index: 0, blockType: 'text' });
+      assembler.push({ type: 'text-delta', index: 0, text: 'partial' });
+      assembler.push({ type: 'block-start', index: 1, blockType: 'tool-call' });
+      assembler.push({
+        type: 'tool-call-delta',
+        index: 1,
+        id: 'call_ok',
+        name: 'bash',
+        argumentsDelta: '{}',
+      });
+      assembler.push({ type: 'finish', reason: { kind: 'max-tokens' } });
+      return assembler;
+    };
+
+    const before = build().blocks();
+    const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);
+    try {
+      assert.deepEqual(build().blocks(), before, 'max-token truncation must be unchanged');
+    } finally {
+      handle.dispose();
+    }
+  });
+
   it('restores the original behaviour on dispose', async () => {
     const { installAssemblerPatch } = await import('../src/assembler.ts');
     const handle = installAssemblerPatch(harness!.BlockAssembler.prototype);

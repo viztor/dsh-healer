@@ -100,7 +100,26 @@ export function isUnnamedToolCall(block: AssembledBlock): boolean {
  * pure function of the assembler's own state so it can be tested without the
  * harness.
  */
-export function assembleWithDrop(assembler: AssemblerLike): AssembledResult {
+export function assembleWithDrop(
+  assembler: AssemblerLike,
+  fallback?: () => AssembledResult,
+): AssembledResult {
+  // The patch reimplements a private method, so it reads fields the class does
+  // not promise to keep. If the shape has changed, fall back to the original
+  // rather than throwing inside a stream — a degraded cause fix is far better
+  // than a broken assembly.
+  if (
+    !Array.isArray(assembler.order) ||
+    typeof assembler.assemble !== 'function' ||
+    typeof assembler.mustGet !== 'function'
+  ) {
+    if (fallback !== undefined) return fallback.call(assembler);
+    throw new Error(
+      'dsh-healer: BlockAssembler internals do not match the shape this patch expects; ' +
+        'refusing to assemble with a patch that cannot read them',
+    );
+  }
+
   const all = assembler.order.map((index) => assembler.assemble(assembler.mustGet(index), index));
   const usable = all.map((block) => !isUnnamedToolCall(block));
   const kept =
@@ -156,7 +175,7 @@ export function installAssemblerPatch(target: AssemblerTarget): AssemblerPatchHa
   }
 
   const patched = function assembled(this: AssemblerLike): AssembledResult {
-    return assembleWithDrop(this);
+    return assembleWithDrop(this, original);
   };
   Object.defineProperty(patched, 'name', { value: 'assembled', configurable: true });
   target.assembled = patched;
