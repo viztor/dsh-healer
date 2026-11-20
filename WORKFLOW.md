@@ -636,7 +636,7 @@ N9/N10/N11 (separate test files), N2/N15.
 | N18 · plugin apply                 | **done**    | `src/index.ts`, `applyWith` + `apply`                                                                                                                                                                                             |
 | N19 · integration, both call paths | **done**    | `test/integration.test.ts` against the real `LlmRuntime.prototype`                                                                                                                                                                |
 | N20 · live session replay          | **done**    | `test/replay.test.ts`; fixtures asserted byte-identical                                                                                                                                                                           |
-| G1 · release gate                  | **done**    | 805 tests (803 passing, 2 skipped); 79/79 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                         |
+| G1 · release gate                  | **done**    | 809 tests (807 passing, 2 skipped); 79/79 mutations caught; `src` and `test` typecheck clean under `strict` + `noUncheckedIndexedAccess`; no local absolute path in any publishable file.                                         |
 | N21 · upstream handoff             | **done**    | `upstream/REPORT.md` + `upstream/assembler-fix.ts`; the fix is verified against the real package by `scripts/verify-upstream-fix.ts`, which proves the defect reproduces before the fix and never writes to the live installation |
 
 ### Defects found and fixed during implementation
@@ -776,6 +776,6 @@ interleaved, dropping the interleaved content instead of moving it, reversing th
 blocks instead of the calls-to-the-end reorder (caught by the rule matrix), and
 building the id index eagerly for every rule (caught by the scale gate).
 
-**Counts.** 79/79 mutants; 805 tests (803 passing, 2 skipped). No live 400→200 was
+**Counts.** 79/79 mutants; 809 tests (807 passing, 2 skipped). No live 400→200 was
 run for this shape — the diagnosis is offline, from the persisted error text and
 the reconstructed wire body — see TESTPLAN §3v and C10.

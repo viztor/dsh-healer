@@ -135,6 +135,11 @@ interface URL {
   readonly href: string;
 }
 
+/** The `URL` constructor, used by the bundle test to address the built file. */
+declare const URL: {
+  new (input: string, base?: string): URL;
+};
+
 declare function structuredClone<T>(value: T): T;
 
 /**

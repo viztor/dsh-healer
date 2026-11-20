@@ -4,7 +4,7 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 805 tests (803 passing, 2 skipped), 79/79 mutations caught, upstream
+**Headline: 809 tests (807 passing, 2 skipped), 79/79 mutations caught, upstream
 fix verified against the real harness.** The line and branch figures in §1 were
 measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
 needs `@vitest/coverage-v8`, which is not a dependency of this package).
@@ -1115,13 +1115,14 @@ request keeps the identity pass-through.
 
 **Verification.**
 
-| layer           | test file                     | what is pinned                                                             |
-| --------------- | ----------------------------- | -------------------------------------------------------------------------- |
-| retry mechanics | `test/reviewer-retry.test.ts` | success replay, discard-then-retry, exhaustion, permanent code, abort, cap |
-| seam scoping    | `test/patch.test.ts`          | only `auto-review` is wrapped; every other purpose is returned by identity |
-| config          | `test/config.test.ts`         | default on, explicit off, non-boolean rejected                             |
-| diagnostics     | `test/command.test.ts`        | `reviewer retry = ON/OFF/—` and it never counts as broken wiring           |
-| shipped bundle  | `test/client.test.ts`         | the settings card carries the switch and its two translations              |
+| layer            | test file                     | what is pinned                                                              |
+| ---------------- | ----------------------------- | --------------------------------------------------------------------------- |
+| retry mechanics  | `test/reviewer-retry.test.ts` | success replay, discard-then-retry, exhaustion, permanent code, abort, cap  |
+| seam scoping     | `test/patch.test.ts`          | only `auto-review` is wrapped; every other purpose is returned by identity  |
+| config           | `test/config.test.ts`         | default on, explicit off, non-boolean rejected                              |
+| diagnostics      | `test/command.test.ts`        | `reviewer retry = ON/OFF/—` and it never counts as broken wiring            |
+| shipped bundle   | `test/client.test.ts`         | the settings card carries the switch and its two translations               |
+| shipped artifact | `test/bundle.test.ts`         | `lib/index.js` retries, honours the switch, and leaves other purposes alone |
 
 The failure mode that matters is covered explicitly: when every attempt fails,
 the last failure chunk is replayed unchanged, so the reviewer still fails closed
