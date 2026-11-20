@@ -458,3 +458,90 @@ describe('applyWith · reporting policies', () => {
     }
   });
 });
+
+describe('applyWith · reviewer retry wiring', () => {
+  /** A prototype whose reviewer stream fails once, then succeeds. */
+  function reviewerPrototype(): { target: PatchTarget; calls: () => number } {
+    let calls = 0;
+    const target: PatchTarget = {
+      streamWithRegistration(this: unknown, _options: StreamOptions) {
+        calls += 1;
+        const chunks =
+          calls === 1
+            ? [{ type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT' } } }]
+            : [{ type: 'finish', reason: { kind: 'completed' } }];
+        return (async function* () {
+          for (const chunk of chunks) yield chunk;
+        })();
+      },
+    };
+    return { target, calls: () => calls };
+  }
+
+  /** Drain a stream the seam returned. */
+  async function drain(stream: unknown): Promise<unknown[]> {
+    const types: unknown[] = [];
+    for await (const chunk of stream as AsyncIterable<{ type?: unknown }>) types.push(chunk.type);
+    return types;
+  }
+
+  it('retries the reviewer in fail-safe mode', async () => {
+    const { target, calls } = reviewerPrototype();
+    const handle = await applyWith(
+      { mode: 'fail-safe' },
+      { runtimePrototype: target, markers: fakeMarkers() },
+    );
+    try {
+      const stream = target.streamWithRegistration!({
+        provider: 'p',
+        model: 'm',
+        messages: [],
+        purpose: 'auto-review',
+      });
+      assert.deepEqual(await drain(stream), ['finish']);
+      assert.equal(calls(), 2, 'the reviewer failure must be retried');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('does not retry the reviewer in check mode', async () => {
+    const { target, calls } = reviewerPrototype();
+    const handle = await applyWith(
+      { mode: 'check' },
+      { runtimePrototype: target, markers: fakeMarkers() },
+    );
+    try {
+      const stream = target.streamWithRegistration!({
+        provider: 'p',
+        model: 'm',
+        messages: [],
+        purpose: 'auto-review',
+      });
+      await drain(stream);
+      assert.equal(calls(), 1, 'check is audit-only and must not make the extra request');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('does not retry when reviewerRetry is off', async () => {
+    const { target, calls } = reviewerPrototype();
+    const handle = await applyWith(
+      { mode: 'fail-safe', reviewerRetry: false },
+      { runtimePrototype: target, markers: fakeMarkers() },
+    );
+    try {
+      const stream = target.streamWithRegistration!({
+        provider: 'p',
+        model: 'm',
+        messages: [],
+        purpose: 'auto-review',
+      });
+      await drain(stream);
+      assert.equal(calls(), 1, 'the configured off switch must win');
+    } finally {
+      handle.dispose();
+    }
+  });
+});

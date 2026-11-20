@@ -655,6 +655,56 @@ const MUTATIONS: readonly Mutation[] = [
     caughtBy:
       'apply · the cause-level patch follows the mode: arms and disarms through /heal auto on and auto off',
   },
+  {
+    name: 'reviewer-retry: retry a permanent failure',
+    file: 'src/reviewer-retry.ts',
+    find: '  return RETRYABLE_FAILURE_CODES.includes(code) ? code : undefined;',
+    replace: '  return code;',
+    caughtBy: 'reviewer retry at the seam: does not retry a permanent reviewer failure',
+  },
+  {
+    name: 'reviewer-retry: retry past the budget',
+    file: 'src/reviewer-retry.ts',
+    find: '    if (attempt >= limits.maxRetries) {',
+    replace: '    if (attempt > limits.maxRetries) {',
+    caughtBy: 'reviewerRetryStream: surfaces the last failure after the budget is spent',
+  },
+  {
+    name: 'reviewer-retry: retry an aborted call',
+    file: 'src/reviewer-retry.ts',
+    find: '    if (signal?.aborted === true) {',
+    replace: '    if (false) {',
+    caughtBy: 'reviewerRetryStream: does not retry when the caller already aborted',
+  },
+  {
+    name: 'reviewer-retry: ignore the buffer cap',
+    file: 'src/reviewer-retry.ts',
+    find: '          if (bufferedBytes > limits.maxBufferedBytes) {',
+    replace: '          if (false) {',
+    caughtBy: 'reviewerRetryStream: commits to an attempt once the buffer cap is crossed',
+  },
+  {
+    name: 'reviewer-retry: replay a failed attempt to the consumer',
+    file: 'src/reviewer-retry.ts',
+    find: '    const waitMs = retryDelayMs(attempt + 1, limits);',
+    replace: '    yield* buffered;\n    const waitMs = retryDelayMs(attempt + 1, limits);',
+    caughtBy: 'reviewerRetryStream: discards a transient failure and replays the retried attempt',
+  },
+  {
+    name: 'patch: wrap every auxiliary purpose, not just the named one',
+    file: 'src/patch.ts',
+    find: "  if (typeof purpose !== 'string' || !policy.purposes.includes(purpose)) return stream;",
+    replace: "  if (typeof purpose !== 'string') return stream;",
+    caughtBy:
+      'reviewer retry at the seam: leaves every other auxiliary purpose untouched, by identity',
+  },
+  {
+    name: 'patch: retry a prepared single-dispatch call',
+    file: 'src/patch.ts',
+    find: '  if (policy === undefined || prepared !== undefined || !policy.enabled()) return stream;',
+    replace: '  if (policy === undefined || !policy.enabled()) return stream;',
+    caughtBy: 'reviewer retry at the seam: does not retry a prepared (single-dispatch) call',
+  },
 ];
 
 /**

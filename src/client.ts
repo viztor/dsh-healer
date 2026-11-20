@@ -43,6 +43,8 @@ export interface HealClientLocaleStrings {
   readonly dropEmptyToolNamesHint: string;
   readonly dropOrphanedResultsLabel: string;
   readonly dropOrphanedResultsHint: string;
+  readonly reviewerRetryLabel: string;
+  readonly reviewerRetryHint: string;
 }
 
 export const NS = 'dsh-healer';
@@ -80,6 +82,9 @@ export const STRINGS: {
       'Drops tool calls with missing or empty name strings, whether fabricated by the assembler or emitted by the model.',
     dropOrphanedResultsLabel: 'Clean orphaned tool results',
     dropOrphanedResultsHint: 'Drops tool results whose corresponding tool calls were removed.',
+    reviewerRetryLabel: 'Retry the auto-reviewer',
+    reviewerRetryHint:
+      'Retries a transient transport failure of the auto-review reviewer instead of failing the tool call; the host already retries the main request.',
   },
   zh: {
     save: '保存',
@@ -106,6 +111,9 @@ export const STRINGS: {
       '清理名称为空或缺失的工具调用，无论它来自 assembler 缺陷还是模型自身输出。',
     dropOrphanedResultsLabel: '清理孤立工具结果',
     dropOrphanedResultsHint: '自动清理缺少对应 tool-call 的工具返回值，避免模型上下文错乱。',
+    reviewerRetryLabel: '自动评审重试',
+    reviewerRetryHint:
+      '自动评审请求遇到瞬时网络故障时自动重试，而不是让工具调用直接失败；主请求本身已有重试。',
   },
 };
 
@@ -135,6 +143,11 @@ export const FIELDS: Record<string, FieldMeta> = {
     labelKey: 'dropOrphanedResultsLabel',
     hintKey: 'dropOrphanedResultsHint',
   },
+  reviewerRetry: {
+    kind: 'boolean',
+    labelKey: 'reviewerRetryLabel',
+    hintKey: 'reviewerRetryHint',
+  },
 };
 
 export interface GroupMeta {
@@ -147,7 +160,7 @@ export const GROUPS: readonly GroupMeta[] = [
   {
     id: 'strategy',
     titleKey: 'groupStrategy',
-    fields: ['mode'],
+    fields: ['mode', 'reviewerRetry'],
   },
   {
     id: 'rules',

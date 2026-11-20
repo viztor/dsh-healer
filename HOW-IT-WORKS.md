@@ -69,6 +69,13 @@ The projection hook has no such blast radius: it is per-session, it runs before
 the request exists, and it cannot touch an auxiliary call. That is why it is the
 primary path and the seam is the fallback.
 
+The seam is also where the plugin's one **stream-level** exception lives. The
+auto-review reviewer is an auxiliary call whose failure is not cosmetic — it runs
+inside `tools/pre-execute`, and a throw there fails the tool call. The host
+retries the agent loop's request but has no retry for an auxiliary call, so the
+seam wraps that one purpose in a retry and leaves every other auxiliary call
+untouched. See §2.5.
+
 ### 2.2 Why the obvious alternatives do not work
 
 | Candidate                                    | Why not                                                                                                                                                                                                                                                                               |
@@ -105,8 +112,9 @@ Five properties, each load-bearing:
    `dsh-session-title`'s main-request path and fail-opens `dsh-agent-loop`'s
    request invariant.
 5. **The return value is passed through untouched** — not wrapped, buffered,
-   re-emitted or reordered. The wrapper is a plain synchronous function: no
-   `async`, no `await`, no iteration. First-token latency is unchanged by
+   re-emitted or reordered — for every request except the one auxiliary purpose
+   named in §2.5. The wrapper is a plain synchronous function: no `async`, no
+   `await`, no iteration on any other path. First-token latency is unchanged by
    construction.
 
 ### 2.4 Recovery: proactive projection, reactive fallback
@@ -185,6 +193,50 @@ Four consequences are load-bearing:
   fresh heal, forever. `fail-safe` now passes the stream through by identity, and
   `test/patch.test.ts` pins that: it asserts the returned value _is_ the provider
   stream, not merely an equivalent one.
+
+### 2.5 The one auxiliary call that is retried
+
+`dsh-experimental-auto-review` reviews every tool call before its body runs. Its
+review is an ordinary model call — `ctx.llm.stream({ purpose: "auto-review", … })`
+— and its result is a one-line JSON decision. When that call ends in a terminal
+error, the plugin converts it into `AutoReviewFailedError`, and the tool body is
+never executed.
+
+The asymmetry that made this worth fixing is measurable. On 2026-11-20, one live
+session (the keshangxian workspace, `session-65579c8e…`) ran on the Command Code
+route while it was intermittently resetting HTTP/2 streams
+(`NGHTTP2_ENHANCE_YOUR_CALM`):
+
+| caller                   | transport failures | recovered | failed tool calls |
+| ------------------------ | ------------------ | --------- | ----------------- |
+| agent loop's own request | 13 in 11 steps     | 11/11     | —                 |
+| auto-review reviewer     | 6 in 53 tool calls | 0/6       | 6                 |
+
+Both callers hit the same failure; only the agent loop retries it. The host's
+retry layers are keyed on `agent/request-error`, which only the agent loop
+dispatches (`dsh-agent-loop`), and the Command Code provider's transport budget
+hangs off the same event. An auxiliary call emits neither, and
+`experimental-auto-review` calls `ctx.llm.stream()` exactly once
+(`dsh-experimental-auto-review/lib/index.js:494`, `:546-556`).
+
+`reviewer-retry.ts` closes that gap at the seam, under three constraints:
+
+- **Scoped.** Only a request whose `purpose` the policy names — `auto-review` —
+  is wrapped. Session titles, compaction and every agent-loop request keep the
+  identity pass-through.
+- **Transient only.** It retries the five codes the host itself treats as
+  transient for the agent loop (`EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`,
+  `TIMEOUT`, `TRANSPORT`). A protocol violation or a bad credential is surfaced
+  immediately; repeating it would only delay the same answer.
+- **Bounded and abortable.** Two retries, 250 ms → 500 ms, each cancelled by the
+  caller's signal. The chunks are buffered until an attempt finishes, because a
+  retry after the consumer has seen a chunk would duplicate output; the buffer is
+  capped at 1 MiB, past which the attempt is committed and never replayed.
+
+When every attempt fails, the last failure chunk is replayed unchanged, so the
+reviewer still fails closed: the tool body does not run. The layer removes a
+spurious denial, never a real one. It follows the live mode: `/heal auto off`
+stops it, and `check`/`off` never perform the extra request.
 
 ---
 
@@ -627,9 +679,10 @@ agent-loop marker re-application necessary and sufficient.
 
 ```ts
 {
-  mode: 'off' | 'check' | 'heal',   // default 'heal'
-  onFindings: 'silent' | 'log' | 'throw',  // default 'log'
-  strictRuleIds: true,              // default true
+  mode: 'off' | 'check' | 'heal' | 'fail-safe',  // default 'fail-safe'
+  onFindings: 'silent' | 'log' | 'throw',         // default 'log'
+  strictRuleIds: true,                            // default true
+  reviewerRetry: true,                            // default true
   rules: { [ruleId]: { enabled: boolean, options?: unknown } },
 }
 ```
@@ -643,6 +696,8 @@ a half-installed patch:
 - With `strictRuleIds`, a rule id that no registered rule provides is a
   **`ConfigError`**. A typo must not silently disable a protection the operator
   believes is on.
+- `reviewerRetry` must be a boolean. It controls §2.5 and is still gated by the
+  operating mode: only `fail-safe` and `heal` perform the retry.
 
 ### 7.1 Modes
 
@@ -651,6 +706,10 @@ a half-installed patch:
 | `off`   | nothing is installed; `apply` returns `{ mode: 'off', dispose() {} }`                                                        |
 | `check` | detects and reports, then returns the **identical** message list — the outbound request is byte-identical to an unhealed one |
 | `heal`  | detects, repairs, reports                                                                                                    |
+
+`fail-safe` and `heal` also arm the two automatic recovery paths: the reactive
+`agent/request-error` hook and the reviewer retry (§2.5). `check` and `off` arm
+neither — a mode an operator picks to _look_ must not perform network work.
 
 `check` is the safe way to adopt the rules against a real history before letting
 them rewrite anything.
@@ -753,18 +812,18 @@ instead of the fixture they describe.
 
 ## 9. Guarantees, and how each is enforced
 
-| Guarantee                                       | Enforced by                                                                                                   |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| The session log is never modified               | The repair is an outbound projection. Nothing writes back; the durable log is only read.                      |
-| Streaming is not impaired                       | The wrapper returns the waterfall's value unchanged and adds no `await`.                                      |
-| A clean request costs nothing                   | The fast path forwards the input object; `heal()` returns the input reference.                                |
-| The agent-loop marker survives                  | Explicit re-mark on the replacement object.                                                                   |
-| The patch cannot silently no-op                 | `SEAM_MISSING` when the method is absent; `SEAM_IDENTITY_MISMATCH` when the live service is a different copy. |
-| Double-loading cannot stack patches             | `Symbol.for` marker plus same-mode idempotence.                                                               |
-| Changing mode cannot be silently ignored        | `MODE_CONFLICT`.                                                                                              |
-| Disabling the plugin is a true revert           | `dispose()` restores the original, guarded against stale handles.                                             |
-| The repair is safe to repeat                    | Engine-owned drop idempotence; rule-authored replacement idempotence.                                         |
-| A malformed list cannot be blamed on the plugin | The engine's fail-safe guard.                                                                                 |
+| Guarantee                                        | Enforced by                                                                                                            |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| The session log is never modified                | The repair is an outbound projection. Nothing writes back; the durable log is only read.                               |
+| Streaming is not impaired on the agent-loop path | The wrapper returns the waterfall's value unchanged and adds no `await`; only the reviewer purpose is buffered (§2.5). |
+| A clean request costs nothing                    | The fast path forwards the input object; `heal()` returns the input reference.                                         |
+| The agent-loop marker survives                   | Explicit re-mark on the replacement object.                                                                            |
+| The patch cannot silently no-op                  | `SEAM_MISSING` when the method is absent; `SEAM_IDENTITY_MISMATCH` when the live service is a different copy.          |
+| Double-loading cannot stack patches              | `Symbol.for` marker plus same-mode idempotence.                                                                        |
+| Changing mode cannot be silently ignored         | `MODE_CONFLICT`.                                                                                                       |
+| Disabling the plugin is a true revert            | `dispose()` restores the original, guarded against stale handles.                                                      |
+| The repair is safe to repeat                     | Engine-owned drop idempotence; rule-authored replacement idempotence.                                                  |
+| A malformed list cannot be blamed on the plugin  | The engine's fail-safe guard.                                                                                          |
 
 ---
 
@@ -782,13 +841,17 @@ instead of the fixture they describe.
   runs per step rather than once at write time.
 - Reorder an interleaved assistant turn, preserving every block, when its calls
   are separated by text or reasoning.
+- Retry the **auto-review reviewer's** auxiliary call on a transient transport
+  failure, so one dropped connection cannot fail the tool call it was
+  authorizing (§2.5).
 
 **Does not:**
 
 - Modify the session log, persistence, or compaction.
-- Touch the response stream.
-- Retry anything. `INVALID_REQUEST` stays non-retryable by design: re-sending
-  identical bytes cannot fix a malformed request.
+- Touch the **agent loop's** response stream.
+- Retry a malformed request. `INVALID_REQUEST` stays non-retryable by design:
+  re-sending identical bytes cannot fix a malformed request. (A transient
+  transport failure of the reviewer is the one retried stream — §2.5.)
 - Fix the **cause**. `BlockAssembler` fabricates the empty-name block; this plugin
   now patches `BlockAssembler.prototype.assembled` to drop such a block at
   assembly, so the poison is never written (D-22). The upstream fix in
@@ -803,25 +866,28 @@ instead of the fixture they describe.
 
 ## 11. Failure modes
 
-| Situation                                  | Behaviour                                                           | Why that is right                                                                   |
-| ------------------------------------------ | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Seam method missing                        | throw `SEAM_MISSING` at install                                     | A no-op would leave every poisoned request failing while the plugin looked healthy. |
-| Live service is a different `dsh-llm` copy | throw `SEAM_IDENTITY_MISMATCH` before installing                    | The patch would target an unused class.                                             |
-| Second install, different mode             | throw `MODE_CONFLICT`                                               | The new config could not take effect.                                               |
-| Config names an unknown rule id            | throw `ConfigError` before installing                               | A typo must not silently disable a protection.                                      |
-| `BlockAssembler` not exported              | warn, keep the seam patch                                           | The cause fix is unavailable; the symptom repair still works.                       |
-| Assembler patch throws                     | warn, keep the seam patch                                           | Same: a degraded layer must not take the others down.                               |
-| Assembler internals changed shape          | fall back to the original `assembled()`                             | A degraded cause fix beats a broken assembly.                                       |
-| `agent/pre-step` carries no session        | skip the projection pass                                            | Nothing to repair; the seam still covers the request.                               |
-| Step is aborted                            | skip the projection pass                                            | A cancelled step must not mutate the session.                                       |
-| The projection pass throws                 | warn, continue the step                                             | A repair plugin must never be the thing that breaks a request.                      |
-| The command registry refuses `/heal`       | warn, keep every patch                                              | `/heal` is a convenience, not a repair path.                                        |
-| The host refuses a listener                | warn, keep every patch                                              | A leaked patch would heal requests for a plugin the host reported as failed.        |
-| `/heal`'s repair pass throws               | return an `error` outcome                                           | The operator asked for a report; a report is what they get.                         |
-| A rule throws                              | propagates                                                          | A half-repaired request is worse than a loud failure.                               |
-| A rule returns garbage                     | the engine overwrites coordinates; unknown shapes yield `undefined` | A rule must survive a vocabulary it was not written against.                        |
-| `options.messages` is not an array         | pass through untouched, consult no rule                             | The plugin must never be the thing that breaks a request.                           |
-| `onFindings: 'throw'` and findings exist   | throw before dispatch                                               | Explicit operator choice, for CI.                                                   |
+| Situation                                  | Behaviour                                                           | Why that is right                                                                       |
+| ------------------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Seam method missing                        | throw `SEAM_MISSING` at install                                     | A no-op would leave every poisoned request failing while the plugin looked healthy.     |
+| Live service is a different `dsh-llm` copy | throw `SEAM_IDENTITY_MISMATCH` before installing                    | The patch would target an unused class.                                                 |
+| Second install, different mode             | throw `MODE_CONFLICT`                                               | The new config could not take effect.                                                   |
+| Config names an unknown rule id            | throw `ConfigError` before installing                               | A typo must not silently disable a protection.                                          |
+| `BlockAssembler` not exported              | warn, keep the seam patch                                           | The cause fix is unavailable; the symptom repair still works.                           |
+| Assembler patch throws                     | warn, keep the seam patch                                           | Same: a degraded layer must not take the others down.                                   |
+| Assembler internals changed shape          | fall back to the original `assembled()`                             | A degraded cause fix beats a broken assembly.                                           |
+| `agent/pre-step` carries no session        | skip the projection pass                                            | Nothing to repair; the seam still covers the request.                                   |
+| Step is aborted                            | skip the projection pass                                            | A cancelled step must not mutate the session.                                           |
+| The projection pass throws                 | warn, continue the step                                             | A repair plugin must never be the thing that breaks a request.                          |
+| The command registry refuses `/heal`       | warn, keep every patch                                              | `/heal` is a convenience, not a repair path.                                            |
+| The host refuses a listener                | warn, keep every patch                                              | A leaked patch would heal requests for a plugin the host reported as failed.            |
+| `/heal`'s repair pass throws               | return an `error` outcome                                           | The operator asked for a report; a report is what they get.                             |
+| A rule throws                              | propagates                                                          | A half-repaired request is worse than a loud failure.                                   |
+| A rule returns garbage                     | the engine overwrites coordinates; unknown shapes yield `undefined` | A rule must survive a vocabulary it was not written against.                            |
+| Reviewer call fails transiently            | retried up to twice, then the original failure is replayed          | The reviewer still fails closed; the layer removes a spurious denial, never a real one. |
+| Reviewer call fails permanently            | no retry                                                            | Repeating a bad credential or a protocol violation only delays the same answer.         |
+| Reviewer retry budget is exhausted         | the last failure chunk is replayed unchanged                        | The tool body still does not run: a retry must never turn a denial into an execution.   |
+| `options.messages` is not an array         | pass through untouched, consult no rule                             | The plugin must never be the thing that breaks a request.                               |
+| `onFindings: 'throw'` and findings exist   | throw before dispatch                                               | Explicit operator choice, for CI.                                                       |
 
 ---
 
@@ -831,6 +897,7 @@ instead of the fixture they describe.
 | ---------------------------- | ------------------------------------------------------------------------------------------ |
 | §2.0 three layers            | `test/assembler.test.ts`, `test/integration.test.ts`, `test/reactive.test.ts`              |
 | §2.3 patch properties        | `test/patch.test.ts`, `test/integration.test.ts`                                           |
+| §2.5 reviewer retry          | `test/reviewer-retry.test.ts`, `test/patch.test.ts`, `test/config.test.ts`                 |
 | §3 rule contract             | `test/rules/*`, `test/engine.test.ts`                                                      |
 | §4 engine algorithm          | `test/engine.test.ts`, `test/engine-replace.test.ts`, `test/fuzz.test.ts`                  |
 | §4.3 message-rule cascade    | `test/engine-replace.test.ts`, `test/reactive.test.ts`                                     |
@@ -847,4 +914,4 @@ instead of the fixture they describe.
 | §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
 | §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
 | §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
-| Every invariant above        | `scripts/mutate.ts` — 72 mutants, each must be caught                                      |
+| Every invariant above        | `scripts/mutate.ts` — 79 mutants, each must be caught                                      |

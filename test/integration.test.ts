@@ -303,6 +303,136 @@ describe('integration: real LlmRuntime seam', { skip: harness === undefined }, (
     const { instance } = makeInstance();
     assert.doesNotThrow(() => assertSeamIdentity(instance, harness!.LlmRuntime.prototype));
   });
+
+  /**
+   * The reviewer retry, exercised through the real `stream()` → patched
+   * `streamWithRegistration` → waterfall → adapter boundary. The unit tests
+   * prove the retry mechanics and the policy scoping; this proves the wiring on
+   * the class the host actually runs, which a fake prototype cannot.
+   */
+  function reviewerInstance(): {
+    readonly instance: { stream(options: StreamOptions): unknown };
+    readonly attempts: () => number;
+  } {
+    assert.ok(harness, 'harness required');
+    const instance = Object.create(harness.LlmRuntime.prototype) as {
+      stream(options: StreamOptions): unknown;
+      ctx: unknown;
+      adapterStream(options: StreamOptions): unknown;
+    };
+    let attempts = 0;
+    instance.adapterStream = () => {
+      attempts += 1;
+      const chunks =
+        attempts === 1
+          ? [{ type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT' } } }]
+          : [
+              { type: 'text-delta', text: '{"risk":"low","decision":"allow"}' },
+              { type: 'finish', reason: { kind: 'completed' } },
+            ];
+      return (async function* () {
+        for (const chunk of chunks) yield chunk;
+      })();
+    };
+    instance.ctx = {
+      waterfall(_this: unknown, _event: string, _options: StreamOptions, inner: () => unknown) {
+        return inner();
+      },
+    };
+    return { instance, attempts: () => attempts };
+  }
+
+  const reviewerPolicy = {
+    purposes: ['auto-review'],
+    limits: { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1, maxBufferedBytes: 1_024 },
+    enabled: () => true,
+  } as const;
+
+  it('retries the auto-review reviewer through the real prototype', async () => {
+    const { instance, attempts } = reviewerInstance();
+    const handle = install(
+      harness!.LlmRuntime.prototype,
+      (messages) => ({ messages }),
+      {
+        isMarked: harness!.isAgentLoopRequest,
+        mark: harness!.markAgentLoopRequest,
+      } satisfies MarkerPort,
+      'fail-safe',
+      reviewerPolicy,
+    );
+    try {
+      const stream = instance.stream({
+        ...request(cleanMessages, false),
+        purpose: 'auto-review',
+      }) as AsyncIterable<{ type?: unknown }>;
+      const seen: unknown[] = [];
+      for await (const chunk of stream) seen.push(chunk.type);
+      assert.deepEqual(seen, ['text-delta', 'finish']);
+      assert.equal(attempts(), 2, 'the first attempt must have been retried once');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('leaves the reviewer exactly one text block after a retry', async () => {
+    // `experimental-auto-review` assembles the reviewer's chunks with the
+    // harness's own `BlockAssembler` and requires "zero or more reasoning blocks
+    // followed by exactly one text block". A retry that replayed the failed
+    // attempt's chunks would produce two, and the decision would be rejected as a
+    // protocol violation even though the retry succeeded. This is the property
+    // the buffering exists to protect, checked with the real assembler.
+    const { instance } = reviewerInstance();
+    const handle = install(
+      harness!.LlmRuntime.prototype,
+      (messages) => ({ messages }),
+      {
+        isMarked: harness!.isAgentLoopRequest,
+        mark: harness!.markAgentLoopRequest,
+      } satisfies MarkerPort,
+      'fail-safe',
+      reviewerPolicy,
+    );
+    try {
+      const stream = instance.stream({
+        ...request(cleanMessages, false),
+        purpose: 'auto-review',
+      }) as AsyncIterable<unknown>;
+      const assembler = new harness!.BlockAssembler();
+      for await (const chunk of stream) assembler.push(chunk);
+      const blocks = assembler.blocks() as readonly { type?: string; text?: string }[];
+      assert.equal(blocks.length, 1, 'one decision, not one per attempt');
+      assert.equal(blocks[0]!.type, 'text');
+      assert.equal(blocks[0]!.text, '{"risk":"low","decision":"allow"}');
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it('does not retry any other auxiliary purpose through the real prototype', async () => {
+    const { instance, attempts } = reviewerInstance();
+    const handle = install(
+      harness!.LlmRuntime.prototype,
+      (messages) => ({ messages }),
+      {
+        isMarked: harness!.isAgentLoopRequest,
+        mark: harness!.markAgentLoopRequest,
+      } satisfies MarkerPort,
+      'fail-safe',
+      reviewerPolicy,
+    );
+    try {
+      const stream = instance.stream({
+        ...request(cleanMessages, false),
+        purpose: 'session-title',
+      }) as AsyncIterable<{ type?: unknown }>;
+      const seen: unknown[] = [];
+      for await (const chunk of stream) seen.push(chunk.type);
+      assert.deepEqual(seen, ['finish']);
+      assert.equal(attempts(), 1, 'a title request must not be retried');
+    } finally {
+      handle.dispose();
+    }
+  });
 });
 
 describe(

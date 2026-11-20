@@ -11,7 +11,7 @@ kind: 'package-bundle'
 
 ## 概述
 
-Heal 分三层保持会话的模型可见历史始终有效：阻止 `BlockAssembler` 伪造出从未收到名称的工具调用（病因），在每一步请求生成之前修复会话的消息投影（症状），并保留一个范围很窄的出站接缝补丁，用于投影无法表达的整条消息删除。正常请求原样透传。默认的 `fail-safe` 模式只在服务商拒绝请求后介入：在内存中修复当前会话的模型可见历史，再交由智能体主循环重试。磁盘上的会话日志始终不被改写。
+Heal 分三层保持会话的模型可见历史始终有效：阻止 `BlockAssembler` 伪造出从未收到名称的工具调用（病因），在每一步请求生成之前修复会话的消息投影（症状），并保留一个范围很窄的出站接缝补丁，用于投影无法表达的整条消息删除。第四层作用于流：让**自动评审器**（auto-review reviewer）不再因一次连接中断而让工具调用失败——这个辅助调用是宿主唯一不做重试的模型请求，Heal 会在宿主已为主循环重试的那几类瞬时故障上重试它，其余辅助调用与主循环请求一律保持原样。正常请求原样透传。默认的 `fail-safe` 模式只在服务商拒绝请求后介入：在内存中修复当前会话的模型可见历史，再交由智能体主循环重试。磁盘上的会话日志始终不被改写。
 
 ## 目录
 
@@ -35,12 +35,13 @@ Heal 分三层保持会话的模型可见历史始终有效：阻止 `BlockAssem
   config:
     mode: fail-safe # off | check | heal | fail-safe（默认）
     onFindings: log # silent | log（默认）| throw
+    reviewerRetry: true # 自动评审器遇到瞬时故障时重试（默认开启）
     rules: { tool-call-order: { enabled: false } } # 每条规则均可单独开关
 ```
 
-`fail-safe` 原样转发每个请求，只在请求被拒绝后修复；`heal` 在每次外发请求前完成清洗；`check` 主动检查并报告发现的问题，请求本身原样转发——此模式不做自动修复、不重试，但显式执行 `/heal` 仍会写入内存修复；`off` 不安装接缝补丁、不自动运行任何逻辑，但仍可用 `/heal` 手工修复。`onFindings` 决定主动检查发现问题时怎么做：`silent`、`log` 或 `throw`（适合 CI）。`strictRuleIds`（默认开启）会在启动时拒绝拼错的规则 id，而不是静默关闭一项保护。
+`fail-safe` 原样转发每个请求，只在请求被拒绝后修复；`heal` 在每次外发请求前完成清洗；`check` 主动检查并报告发现的问题，请求本身原样转发——此模式不做自动修复、不重试，但显式执行 `/heal` 仍会写入内存修复；`off` 不安装接缝补丁、不自动运行任何逻辑，但仍可用 `/heal` 手工修复。`onFindings` 决定主动检查发现问题时怎么做：`silent`、`log` 或 `throw`（适合 CI）。`strictRuleIds`（默认开启）会在启动时拒绝拼错的规则 id，而不是静默关闭一项保护。`reviewerRetry`（默认开启）在自动评审器的调用以宿主已为主循环重试的瞬时错误码结束时重试该调用；仅在 `fail-safe` 与 `heal` 模式下生效，`check` 与 `off` 不会发出这次额外请求。
 
-`/heal` 检查当前会话并在内存中修复发现的问题。它是显式指令而非策略，因此在所有模式下都会执行，包括 `check` 与 `off`；修复写入内存投影，下一个请求已是干净的，该命令不会改变运行模式；`/heal auto on` 恢复启动时的模式——`fail-safe` 或 `heal`（若启动时 `mode: off`，没有可启用的补丁，命令会拒绝）；`/heal auto off` 关闭自动恢复；`/heal status` 显示当前模式与生效的规则 id；`/heal doctor` 报告接缝、`agent/request-error` 钩子与会话投影是 `OK` 还是 `MISSING`（调用未携带会话时显示 `—`）；`/heal help` 列出全部命令。命令输出为中英双语、一行一条事实：宿主的命令调用不携带 locale。在 Web 端，客户端 bundle 会在插件页注册一张 Heal 设置卡片：运行模式与两个修复开关，它们分别是 `tool-call-name` 与 `orphan-tool-result` 规则的别名。保存后即刻作用于运行中的插件、无需重启，只有以 `mode: off` 启动的宿主没有可启用的补丁。
+`/heal` 检查当前会话并在内存中修复发现的问题。它是显式指令而非策略，因此在所有模式下都会执行，包括 `check` 与 `off`；修复写入内存投影，下一个请求已是干净的，该命令不会改变运行模式；`/heal auto on` 恢复启动时的模式——`fail-safe` 或 `heal`（若启动时 `mode: off`，没有可启用的补丁，命令会拒绝）；`/heal auto off` 关闭自动恢复；`/heal status` 显示当前模式与生效的规则 id；`/heal doctor` 报告接缝、组装器补丁、`agent/request-error` 钩子、`agent/pre-step` 投影钩子、会话投影与评审重试层是 `OK` 还是 `MISSING`（调用未携带会话时显示 `—`；评审重试显示 `ON`/`OFF`，不会被计为接线故障）；`/heal help` 列出全部命令。命令输出为中英双语、一行一条事实：宿主的命令调用不携带 locale。在 Web 端，客户端 bundle 会在插件页注册一张 Heal 设置卡片：运行模式、评审重试开关与两个修复开关，后两者分别是 `tool-call-name` 与 `orphan-tool-result` 规则的别名。保存后即刻作用于运行中的插件、无需重启，只有以 `mode: off` 启动的宿主没有可启用的补丁。
 
 ---
 
@@ -51,7 +52,7 @@ Heal 分三层保持会话的模型可见历史始终有效：阻止 `BlockAssem
 <details>
 <summary>实现细节 — 点击展开</summary>
 
-三层按介入的早晚排序。**病因：** 给 `BlockAssembler.prototype.assembled` 打补丁，丢弃从未收到名称的工具调用块，而不是发出 `name: ""` —— 被伪造的块才是污染会话的根源，而不存在的块永远不需要修复。**症状：** `agent/pre-step` 在每一步请求生成之前运行 `repairSessionSurface`；`dsh-agent-loop` 从 `session.deriveMessages()` 生成请求，而它会应用投影，因此请求天然有效。**删除兜底：** `LlmRuntime` 原型上的 `streamWithRegistration`，即运行时生成线上请求体之前的最后一站，只在修复需要删除整条消息时改写请求 —— 投影映射可以替换消息内容，却无法删除消息。无需修复时，同一对象被原样转发，服务商返回的流按原对象交回，不包装、不缓冲、不重放。请求被改写时会重新打上 harness 的 `markAgentLoopRequest` 标记，因为该标记按对象身份识别。
+三层按介入的早晚排序。**病因：** 给 `BlockAssembler.prototype.assembled` 打补丁，丢弃从未收到名称的工具调用块，而不是发出 `name: ""` —— 被伪造的块才是污染会话的根源，而不存在的块永远不需要修复。**症状：** `agent/pre-step` 在每一步请求生成之前运行 `repairSessionSurface`；`dsh-agent-loop` 从 `session.deriveMessages()` 生成请求，而它会应用投影，因此请求天然有效。**删除兜底：** `LlmRuntime` 原型上的 `streamWithRegistration`，即运行时生成线上请求体之前的最后一站，只在修复需要删除整条消息时改写请求 —— 投影映射可以替换消息内容，却无法删除消息。无需修复时，同一对象被原样转发，服务商返回的流按原对象交回，不包装、不缓冲、不重放——只有一个明确的例外：自动评审器的流会被缓冲并在瞬时故障时重试，因为评审失败会直接让工具调用失败，而宿主对辅助请求没有任何重试。请求被改写时会重新打上 harness 的 `markAgentLoopRequest` 标记，因为该标记按对象身份识别。
 
 恢复有两条路径。主动路径在 `heal` 与 `check` 模式下把消息列表交给规则流水线。反应路径在 `fail-safe` 与 `heal` 模式下监听 harness 的 `agent/request-error` 瀑布：先确认失败是可恢复的无效请求拒绝，再修复会话中模型可见的消息，用 harness 自身的 `deriveEventMessage` 把每条被修复的消息映射回表面序列，并把内容级修复写入 `surfaceManager._state.projectedMessages`。只有投影真正落地时才返回 `{ kind: 'retry' }`；没有可投影的修复时，不会重发一个字节完全相同的请求。
 

@@ -796,6 +796,68 @@ the keep/drop decision lives in `assembled`, which already filters for max-token
 truncation and prunes the replay envelope in step. Extending that one decision
 keeps emitted blocks and replay metadata aligned.
 
+**D-23 · Retry the auto-review reviewer's call at the seam; leave every other
+auxiliary call alone.**
+**Decision:** `reviewerRetry` (default `true`) wraps the one auxiliary purpose
+`auto-review`. When that stream ends in a terminal `finish` whose failure code is
+one the host itself retries for the agent loop (`EMPTY_RESPONSE`, `RATE_LIMIT`,
+`SERVER`, `TIMEOUT`, `TRANSPORT`), the seam discards the attempt and reopens it —
+twice, with a 250 ms → 500 ms backoff, cancelled by the caller's signal, and only
+while the mode is `fail-safe` or `heal`. Chunks are buffered until an attempt
+finishes (capped at 1 MiB) so a retry can never duplicate output the consumer has
+already seen. Every other auxiliary purpose — session titles, compaction — and
+every agent-loop request keep the identity pass-through.
+
+**Why:** the reviewer is the one auxiliary call whose failure fails a tool call.
+It runs inside `tools/pre-execute`, and `experimental-auto-review` converts any
+terminal error into `AutoReviewFailedError`, so the body never runs
+(`dsh-experimental-auto-review/lib/index.js:494`, `:546-556`). The host has no
+retry for it: `dsh-llm-retry` listens on `agent/request-error`, which only the
+agent loop dispatches (`dsh-agent-loop/lib/index.js:929`), and the Command Code
+provider's transport budget hangs off the same event.
+
+The asymmetry was measured on 2026-11-20 in one live session (keshangxian
+workspace, `session-65579c8e…`) on a route that was resetting HTTP/2 streams
+(`NGHTTP2_ENHANCE_YOUR_CALM`):
+
+- the agent loop's own request hit the failure **13 times across 11 steps**, and
+  every step still produced a message — the harness retried each one;
+- the reviewer hit it **6 times in 53 tool calls**, and all six became failed
+  tool calls.
+
+The same class of failure is not provider-specific: on the same day an
+`opencode-go` session recorded four reviewer failures with
+`other side closed (UND_ERR_SOCKET)` between 22:47 and 23:04. A fix tied to one
+provider would have missed that.
+
+**Why buffer instead of pass through:** a retry is only sound before the consumer
+has received a chunk. The reviewer's answer is one small JSON object, so holding
+it until the attempt finishes is cheap and invisible to the reviewer's own
+`BlockAssembler`; the cap keeps a caller that streams a large answer from growing
+without bound, and past the cap the attempt is committed and never replayed.
+
+**Why fail closed:** when every attempt fails, the last failure chunk is replayed
+unchanged, so the reviewer still denies and the tool body does not run. The layer
+removes a spurious denial; it never turns a denial into an execution.
+
+**Why the mode gate:** `check` and `off` must not perform network work — the same
+rule that keeps the proactive and reactive paths out of those modes — and
+`/heal auto off` must stop every automatic path, this one included.
+
+**Rejected:** retrying every auxiliary call. Titling failures are cosmetic, and
+compaction streams an answer large enough that the buffer cap would commit to the
+first attempt anyway; widening the blast radius buys nothing the evidence
+supports.
+**Rejected:** patching `experimental-auto-review` itself. It is a host package;
+the healer already owns the seam and the live mode switch, and a host upgrade
+would silently drop an external patch.
+**Rejected:** retrying on `agent/request-error`. The reviewer never dispatches
+that event, which is the entire reason it has no retry today.
+**Rejected:** unbounded retries. The agent loop's policy allows five attempts
+with exponential backoff because a turn can wait; an auxiliary call sits in front
+of a tool call, so three attempts bounded to about a second of waiting is the
+right cost, and it keeps the original failure prompt when the route is truly down.
+
 ---
 
 ## B. Corrections required in SPEC.md

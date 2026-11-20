@@ -26,6 +26,12 @@ import {
 } from '../src/patch.ts';
 import type { MarkerPort, PatchTarget, StreamOptions } from '../src/patch.ts';
 import type { MessageLike } from '../src/types.ts';
+import { DEFAULT_REVIEWER_RETRY_LIMITS } from '../src/reviewer-retry.ts';
+import type {
+  ReviewerRetryLimits,
+  ReviewerRetryPolicy,
+  StreamChunk,
+} from '../src/reviewer-retry.ts';
 
 /** A marker port backed by a real WeakSet, mirroring the harness. */
 function fakeMarkers(): MarkerPort & { marked: WeakSet<object> } {
@@ -635,5 +641,244 @@ describe('patch wrapper · fail-safe mode', () => {
     wrapped(dirtyOptions);
 
     assert.equal(heals, 0, 'fail-safe must not heal proactively — that is what heal mode is for');
+  });
+});
+
+/**
+ * The reviewer-retry layer at the seam.
+ *
+ * The point of these tests is **scope**, not the retry mechanics (which
+ * `reviewer-retry.test.ts` owns): the policy may only ever wrap the auxiliary
+ * calls it names, and every other request keeps the byte-identical pass-through
+ * the rest of this file asserts.
+ */
+describe('reviewer retry at the seam', () => {
+  /** A terminal error chunk with the given failure code. */
+  function finishErr(code: string): StreamChunk {
+    return { type: 'finish', reason: { kind: 'error', failure: { code, message: code } } };
+  }
+
+  /** A clean terminal chunk. */
+  function finishOk(): StreamChunk {
+    return { type: 'finish', reason: { kind: 'completed' } };
+  }
+
+  /** A stream that yields the given chunks. */
+  function chunkStream(...chunks: readonly StreamChunk[]): AsyncIterable<StreamChunk> {
+    return {
+      [Symbol.asyncIterator]() {
+        let index = 0;
+        return {
+          async next(): Promise<IteratorResult<StreamChunk>> {
+            if (index >= chunks.length) return { done: true, value: undefined };
+            const value = chunks[index]!;
+            index += 1;
+            return { done: false, value };
+          },
+        };
+      },
+    };
+  }
+
+  /** Drain a stream. */
+  async function collect(stream: unknown): Promise<StreamChunk[]> {
+    const chunks: StreamChunk[] = [];
+    for await (const chunk of stream as AsyncIterable<StreamChunk>) chunks.push(chunk);
+    return chunks;
+  }
+
+  /** The policy with a 1 ms backoff, so a retry test never waits. */
+  function reviewerPolicy(
+    overrides: Partial<ReviewerRetryLimits> = {},
+    onRetry?: ReviewerRetryPolicy['onRetry'],
+  ): ReviewerRetryPolicy {
+    return {
+      purposes: ['auto-review'],
+      limits: { ...DEFAULT_REVIEWER_RETRY_LIMITS, baseDelayMs: 1, ...overrides },
+      enabled: () => true,
+      ...(onRetry === undefined ? {} : { onRetry }),
+    };
+  }
+
+  const reviewerRequest: StreamOptions = { ...cleanOptions, purpose: 'auto-review' };
+
+  it('retries a transient reviewer failure and replays the successful attempt', async () => {
+    let calls = 0;
+    const original = function (this: unknown, _options: StreamOptions) {
+      calls += 1;
+      return calls === 1
+        ? chunkStream(finishErr('TRANSPORT'))
+        : chunkStream(
+            { type: 'text-delta', text: '{"risk":"low","decision":"allow"}' },
+            finishOk(),
+          );
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy(),
+    );
+
+    const chunks = await collect(wrapped(reviewerRequest));
+    assert.equal(calls, 2, 'one retry must reopen the request');
+    assert.deepEqual(
+      chunks.map((chunk) => chunk.type),
+      ['text-delta', 'finish'],
+    );
+    assert.equal(chunks[1]!.reason !== undefined, true);
+  });
+
+  it('reports each retry through the policy hook', async () => {
+    const seen: unknown[] = [];
+    let calls = 0;
+    const original = () => {
+      calls += 1;
+      return calls === 1 ? chunkStream(finishErr('TIMEOUT')) : chunkStream(finishOk());
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy({}, (attempt) => seen.push(attempt)),
+    );
+
+    await collect(wrapped(reviewerRequest));
+    assert.deepEqual(seen, [{ attempt: 1, code: 'TIMEOUT', delayMs: 1 }]);
+  });
+
+  it('surfaces the reviewer failure when the budget is spent', async () => {
+    const original = () => chunkStream(finishErr('TRANSPORT'));
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy({ maxRetries: 0 }),
+    );
+
+    const chunks = await collect(wrapped(reviewerRequest));
+    assert.deepEqual(chunks, [finishErr('TRANSPORT')]);
+  });
+
+  it('does not retry a permanent reviewer failure', async () => {
+    let calls = 0;
+    const original = () => {
+      calls += 1;
+      return chunkStream(finishErr('INVALID_CREDENTIAL'));
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy(),
+    );
+
+    assert.deepEqual(await collect(wrapped(reviewerRequest)), [finishErr('INVALID_CREDENTIAL')]);
+    assert.equal(calls, 1);
+  });
+
+  it('leaves every other auxiliary purpose untouched, by identity', () => {
+    const sentinel = chunkStream(finishOk());
+    const original = () => sentinel;
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy(),
+    );
+
+    for (const purpose of ['session-title', 'compact', 'anything-else']) {
+      assert.equal(
+        wrapped({ ...cleanOptions, purpose }),
+        sentinel,
+        `purpose "${purpose}" must not be wrapped`,
+      );
+    }
+  });
+
+  it('leaves the reviewer alone when the mode disables recovery', () => {
+    const sentinel = chunkStream(finishOk());
+    const original = () => sentinel;
+    const policy = reviewerPolicy();
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'check',
+      { ...policy, enabled: () => false },
+    );
+
+    assert.equal(wrapped(reviewerRequest), sentinel);
+  });
+
+  it('leaves the reviewer alone when the plugin is not configured to retry', () => {
+    const sentinel = chunkStream(finishOk());
+    const wrapped = wrapStreamWithRegistration(
+      () => sentinel,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+    );
+
+    assert.equal(wrapped(reviewerRequest), sentinel, 'no policy means no wrapper');
+  });
+
+  it('does not retry a prepared (single-dispatch) call', () => {
+    const sentinel = chunkStream(finishErr('TRANSPORT'));
+    const wrapped = wrapStreamWithRegistration(
+      () => sentinel,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy(),
+    );
+
+    assert.equal(
+      wrapped(reviewerRequest, { registration: 'r' }),
+      sentinel,
+      'a prepared call cannot be dispatched twice, so it must not be wrapped',
+    );
+  });
+
+  it('leaves a non-iterable stream value untouched', () => {
+    const sentinel = { kind: 'sentinel' };
+    const wrapped = wrapStreamWithRegistration(
+      () => sentinel,
+      healerDroppingTag('drop'),
+      fakeMarkers(),
+      'fail-safe',
+      reviewerPolicy(),
+    );
+
+    assert.equal(wrapped(reviewerRequest), sentinel);
+  });
+
+  it('does not consult the healer for the reviewer, in any mode', () => {
+    let heals = 0;
+    let calls = 0;
+    const original = () => {
+      calls += 1;
+      return calls === 1 ? chunkStream(finishErr('TRANSPORT')) : chunkStream(finishOk());
+    };
+    const wrapped = wrapStreamWithRegistration(
+      original,
+      (messages) => {
+        heals += 1;
+        return { messages };
+      },
+      fakeMarkers(),
+      'heal',
+      reviewerPolicy(),
+    );
+
+    return collect(wrapped({ ...dirtyOptions, purpose: 'auto-review' })).then(() => {
+      assert.equal(heals, 0, 'the reviewer request must never be rewritten');
+      assert.equal(calls, 2);
+    });
   });
 });

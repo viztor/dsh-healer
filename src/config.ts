@@ -99,6 +99,13 @@ export const Config: unknown = z
           'Drop orphaned tool results answering calls that were dropped. Alias for the orphan-tool-result rule.',
         )
         .volatile(),
+      reviewerRetry: z
+        .boolean()
+        .default(true)
+        .description(
+          'Retry a transiently failed auto-review reviewer call instead of failing the tool call. Covers the transport failures the host already retries for the agent loop.',
+        )
+        .volatile(),
     })
   : undefined;
 
@@ -114,6 +121,14 @@ export interface HealConfig {
   readonly rules: Readonly<Record<string, RuleConfig>>;
   readonly onFindings: FindingAction;
   readonly strictRuleIds: boolean;
+  /**
+   * Whether a transiently failed auto-review reviewer call is retried.
+   *
+   * The reviewer is the one auxiliary call whose failure fails a tool call, and
+   * it is the one model call the host has no retry for (see
+   * `reviewer-retry.ts`). Defaults on; the operating mode still gates it.
+   */
+  readonly reviewerRetry: boolean;
 }
 
 /** The defaults, which are also the documented behaviour. */
@@ -122,6 +137,7 @@ export const DEFAULT_CONFIG: HealConfig = {
   rules: {},
   onFindings: 'log',
   strictRuleIds: true,
+  reviewerRetry: true,
 };
 
 const MODES: readonly HealMode[] = ['off', 'check', 'heal', 'fail-safe'];
@@ -164,6 +180,7 @@ const CONFIG_KEYS = [
   'rules',
   'dropEmptyToolNames',
   'dropOrphanedResults',
+  'reviewerRetry',
 ] as const;
 
 /**
@@ -243,6 +260,12 @@ export function resolveConfig(raw: unknown): HealConfig {
     throw new ConfigError('dsh-healer: config.strictRuleIds must be a boolean');
   }
 
+  const rawReviewerRetry = unwrapVolatile(raw.reviewerRetry);
+  const reviewerRetry = (rawReviewerRetry ?? DEFAULT_CONFIG.reviewerRetry) as boolean;
+  if (typeof reviewerRetry !== 'boolean') {
+    throw new ConfigError('dsh-healer: config.reviewerRetry must be a boolean');
+  }
+
   const rules: Record<string, RuleConfig> = {};
   const rawRules = unwrapVolatile(raw.rules) ?? {};
   if (!isRecord(rawRules)) {
@@ -285,7 +308,7 @@ export function resolveConfig(raw: unknown): HealConfig {
     if (rules[ruleId] === undefined) rules[ruleId] = { enabled: false };
   }
 
-  return { mode, rules, onFindings, strictRuleIds };
+  return { mode, rules, onFindings, strictRuleIds, reviewerRetry };
 }
 
 /** The engine options implied by a resolved config. */

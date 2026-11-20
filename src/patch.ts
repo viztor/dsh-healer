@@ -25,6 +25,8 @@
  */
 
 import type { MessageLike } from './types.ts';
+import { asAbortSignalLike, isAsyncIterable, reviewerRetryStream } from './reviewer-retry.ts';
+import type { ReviewerRetryPolicy, StreamChunk } from './reviewer-retry.ts';
 
 /** The shape of one request as it reaches the seam. */
 export interface StreamOptions {
@@ -130,25 +132,83 @@ export function isRecoverableError(err: unknown): boolean {
 }
 
 /**
+ * Wrap one auxiliary stream in the reviewer retry, when the policy arms it.
+ *
+ * Every condition is a reason **not** to wrap: no policy, a disabled mode, a
+ * different purpose, a prepared (single-dispatch) call, or a value that is not
+ * an async iterable. Returning the original value by identity in those cases
+ * keeps the byte-identical pass-through every other caller relies on.
+ *
+ * The first attempt reuses the stream the seam already opened; a retry calls
+ * `original` again, which re-runs adapter selection and dispatch. A `prepared`
+ * call is excluded because the harness forbids dispatching one twice
+ * (`dsh-llm`: "a prepared LLM call can only be dispatched once"), and the
+ * reviewer never uses one.
+ */
+function maybeRetryReviewer(
+  stream: unknown,
+  original: StreamWithRegistration,
+  receiver: unknown,
+  options: StreamOptions,
+  prepared: unknown,
+  policy: ReviewerRetryPolicy | undefined,
+): unknown {
+  if (policy === undefined || prepared !== undefined || !policy.enabled()) return stream;
+  const purpose = options.purpose;
+  if (typeof purpose !== 'string' || !policy.purposes.includes(purpose)) return stream;
+  if (!isAsyncIterable(stream)) return stream;
+
+  let pending: AsyncIterable<StreamChunk> | undefined = stream;
+  const open = (): AsyncIterable<StreamChunk> => {
+    if (pending !== undefined) {
+      const opened = pending;
+      pending = undefined;
+      return opened;
+    }
+    const next = original.call(receiver, options, prepared);
+    if (!isAsyncIterable(next)) {
+      throw new Error(
+        'dsh-healer: a retried auxiliary stream is not async-iterable, so it cannot be retried',
+      );
+    }
+    return next;
+  };
+
+  return reviewerRetryStream(
+    open,
+    asAbortSignalLike(options.signal),
+    policy.limits,
+    policy.onRetry === undefined ? {} : { onRetry: policy.onRetry },
+  );
+}
+
+/**
  * Build the wrapped method.
  *
  * The wrapper does **proactive** work only: `heal` rewrites the request before
  * dispatch, `check` reports without rewriting, and `off`/`fail-safe` pass the
  * request and the stream straight through.
  *
- * `fail-safe` deliberately does **not** intercept the stream. An earlier version
- * watched for a provider error chunk and healed-and-retried inside this method,
- * which hid the failure from `dsh-agent-loop` — so the `agent/request-error`
- * hook that repairs the *session* never ran. Every later request then paid a
- * failed round-trip plus a fresh heal, indefinitely, because the durable history
- * was still poisoned. Letting the error surface is what lets the hook fix the
- * cause rather than one symptom of it.
+ * `fail-safe` deliberately does **not** intercept the agent loop's stream. An
+ * earlier version watched for a provider error chunk and healed-and-retried
+ * inside this method, which hid the failure from `dsh-agent-loop` — so the
+ * `agent/request-error` hook that repairs the *session* never ran. Every later
+ * request then paid a failed round-trip plus a fresh heal, indefinitely,
+ * because the durable history was still poisoned. Letting the error surface is
+ * what lets the hook fix the cause rather than one symptom of it.
+ *
+ * The one stream this wrapper may hold is an **auxiliary** call the policy names
+ * (the auto-review reviewer): the host retries the agent loop's request itself
+ * but has no retry for an auxiliary call, so one dropped connection there is
+ * final. See `reviewer-retry.ts` for the measured asymmetry and why replaying
+ * that stream is safe.
  */
 export function wrapStreamWithRegistration(
   original: StreamWithRegistration,
   heal: HealMessages,
   markers: MarkerPort,
   mode: string | (() => string) = 'fail-safe',
+  reviewerRetry?: ReviewerRetryPolicy,
 ): StreamWithRegistration {
   const getMode = typeof mode === 'function' ? mode : () => mode;
 
@@ -163,7 +223,8 @@ export function wrapStreamWithRegistration(
     // Those callers own their message lists and their output protocol; a rewrite
     // there is at best a no-op and at worst a broken review.
     if (isAuxiliaryRequest(options)) {
-      return original.call(this, options, prepared);
+      const stream = original.call(this, options, prepared);
+      return maybeRetryReviewer(stream, original, this, options, prepared, reviewerRetry);
     }
 
     const currentMode = getMode();
@@ -232,6 +293,7 @@ export function install(
   heal: HealMessages,
   markers: MarkerPort,
   mode: string | (() => string) = 'fail-safe',
+  reviewerRetry?: ReviewerRetryPolicy,
   seamName = 'streamWithRegistration',
 ): PatchHandle {
   let dynamicMode = typeof mode === 'function' ? mode() : mode;
@@ -265,6 +327,7 @@ export function install(
     heal,
     markers,
     getMode,
+    reviewerRetry,
   );
   // Preserve the seam's own name so diagnostics still read sensibly.
   Object.defineProperty(wrapped, 'name', { value: seamName, configurable: true });

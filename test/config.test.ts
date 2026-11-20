@@ -167,3 +167,19 @@ describe('resolveConfig · unknown top-level keys', () => {
     );
   });
 });
+
+describe('resolveConfig · reviewer retry', () => {
+  it('defaults on, because it is the layer that keeps a reviewer blip from failing a tool call', () => {
+    assert.equal(resolveConfig({}).reviewerRetry, true);
+    assert.equal(DEFAULT_CONFIG.reviewerRetry, true);
+  });
+
+  it('can be turned off explicitly', () => {
+    assert.equal(resolveConfig({ reviewerRetry: false }).reviewerRetry, false);
+  });
+
+  it('rejects a non-boolean rather than guessing', () => {
+    assert.throws(() => resolveConfig({ reviewerRetry: 'yes' }), ConfigError);
+    assert.throws(() => resolveConfig({ reviewerRetry: 1 }), ConfigError);
+  });
+});

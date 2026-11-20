@@ -137,6 +137,17 @@ interface URL {
 
 declare function structuredClone<T>(value: T): T;
 
+/**
+ * The two timer globals the retry layer's backoff needs.
+ *
+ * `lib: ["ES2023"]` and `types: []` declare neither, and pulling in all of
+ * `@types/node` for two calls would change what every other global resolves to.
+ * Both exist in every host this plugin runs in (Node, and the test runner), so
+ * only the used surface is declared.
+ */
+declare function setTimeout(handler: () => void, timeout?: number): unknown;
+declare function clearTimeout(handle: unknown): void;
+
 declare module 'node:child_process' {
   /** Options shared by the synchronous spawn helpers. */
   interface SyncOptions {

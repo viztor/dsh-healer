@@ -463,6 +463,7 @@ describe('executeHealCommand · doctor', () => {
       projection: boolean | undefined;
       assembler: boolean | undefined;
       projectionHook: boolean | undefined;
+      reviewerRetry: boolean | undefined;
     }> = {},
   ): CommandController {
     const state = {
@@ -472,6 +473,7 @@ describe('executeHealCommand · doctor', () => {
       projection: 'projection' in overrides ? overrides.projection : true,
       assembler: 'assembler' in overrides ? overrides.assembler : true,
       projectionHook: 'projectionHook' in overrides ? overrides.projectionHook : true,
+      reviewerRetry: 'reviewerRetry' in overrides ? overrides.reviewerRetry : true,
     };
     return {
       getMode: () => state.mode,
@@ -487,6 +489,7 @@ describe('executeHealCommand · doctor', () => {
         projection: state.projection,
         assembler: state.assembler,
         projectionHook: state.projectionHook,
+        reviewerRetry: state.reviewerRetry,
       }),
     };
   }
@@ -546,6 +549,28 @@ describe('executeHealCommand · doctor', () => {
     assert.equal(outcome.kind, 'success');
     assert.match(outcome.text, /assembler = —/);
     assert.match(outcome.text, /projection hook = —/);
+  });
+
+  it('reports the reviewer-retry layer without counting it as wiring', () => {
+    const on = executeHealCommand({ rawInput: 'doctor' }, diagnosingController());
+    assert.equal(on.kind, 'success');
+    assert.match(on.text, /reviewer retry = ON/);
+
+    // Off is a configuration choice, not a broken install: the doctor must stay
+    // green when the operator (or a check/off mode) disables the retry.
+    const off = executeHealCommand(
+      { rawInput: 'doctor' },
+      diagnosingController({ reviewerRetry: false }),
+    );
+    assert.equal(off.kind, 'success');
+    assert.match(off.text, /reviewer retry = OFF/);
+
+    const unreported = executeHealCommand(
+      { rawInput: 'doctor' },
+      diagnosingController({ reviewerRetry: undefined }),
+    );
+    assert.equal(unreported.kind, 'success');
+    assert.match(unreported.text, /reviewer retry = —/);
   });
 
   it('does not count an absent session against the plugin', () => {

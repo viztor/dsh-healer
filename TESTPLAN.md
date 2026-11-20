@@ -4,7 +4,7 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 764 tests (762 passing, 2 skipped), 72/72 mutations caught, upstream
+**Headline: 805 tests (803 passing, 2 skipped), 79/79 mutations caught, upstream
 fix verified against the real harness.** The line and branch figures in §1 were
 measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
 needs `@vitest/coverage-v8`, which is not a dependency of this package).
@@ -31,19 +31,24 @@ most here.
 
 ### 2.1 Coverage
 
-| file                     | line %    | branch %  | funcs %   | residual gap                    |
-| ------------------------ | --------- | --------- | --------- | ------------------------------- |
-| `src/config.ts`          | 100.00    | 100.00    | 100.00    | —                               |
-| `src/engine.ts`          | 100.00    | 96.67     | 100.00    | defensive branches              |
-| `src/index.ts`           | 100.00    | 95.74     | 100.00    | —                               |
-| `src/markers.ts`         | 100.00    | 100.00    | 100.00    | —                               |
-| `src/narrow.ts`          | 100.00    | 100.00    | 100.00    | —                               |
-| `src/patch.ts`           | 100.00    | 100.00    | 100.00    | —                               |
-| `src/resolve-harness.ts` | 94.22     | 88.37     | 100.00    | the async scan wrapper (see C9) |
-| `src/rules/*`            | 100.00    | 100.00    | 100.00    | —                               |
-| **all**                  | **99.44** | **96.39** | **96.63** |                                 |
+| file                     | line %    | branch %  | funcs %   | residual gap                           |
+| ------------------------ | --------- | --------- | --------- | -------------------------------------- |
+| `src/config.ts`          | 98.59     | 96.66     | 100.00    | the schema-unavailable path            |
+| `src/engine.ts`          | 100.00    | 92.72     | 100.00    | defensive branches                     |
+| `src/index.ts`           | 96.29     | 84.43     | 92.30     | host-wiring failure paths              |
+| `src/markers.ts`         | 100.00    | 87.50     | 100.00    | the non-object marker guard            |
+| `src/narrow.ts`          | 100.00    | 100.00    | 100.00    | —                                      |
+| `src/patch.ts`           | 96.10     | 93.97     | 92.85     | the retried-stream guard               |
+| `src/resolve-harness.ts` | 79.09     | 85.13     | 70.58     | the async scan wrapper (see C9)        |
+| `src/reviewer-retry.ts`  | 98.78     | 92.75     | 100.00    | the unreachable `JSON.stringify` catch |
+| `src/rules/*`            | 100.00    | 93.37     | 100.00    | —                                      |
+| **all (src)**            | **95.91** | **89.33** | **94.03** |                                        |
 
-### 2.2 Mutation testing — 72/72 caught
+Measured with `vp test --coverage` on 2026-11-21. The percentages move with the
+suite and the environment (the harness-resolution branches depend on which DSH
+layout is present); the residual-gap column is the durable part.
+
+### 2.2 Mutation testing — 79/79 caught
 
 `node scripts/mutate.ts` breaks one invariant at a time in a throwaway copy and
 asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.ts --list` prints
@@ -53,7 +58,7 @@ documents carried three different stale numbers when this was added — 26, 39 a
 for a gate with 46 — because a number in prose is only updated by someone who reads
 it as a number.
 
-The 72 mutants cover:
+The 79 mutants cover:
 
 - **Identity**: returning a copy instead of the input reference; cloning on the
   clean path.
@@ -76,6 +81,10 @@ The 72 mutants cover:
   an answered call as orphaned (the immediate window), and dropping the whole
   message instead of just the call blocks.
 - **The narrowing helpers and the config guards.**
+- **The reviewer retry**: retrying a permanent failure, retrying past the budget,
+  retrying an aborted call, ignoring the buffer cap, replaying a failed attempt to
+  the consumer, wrapping every auxiliary purpose instead of the named one, and
+  retrying a prepared single-dispatch call.
 
 The four mutants this pass added, by name: `rule/tool-call-order: treat a standard
 text-then-calls turn as interleaved`, `rule/tool-call-order: drop the interleaved
@@ -1070,6 +1079,53 @@ cordis context and asserts, for the `agent/pre-step` listener:
 The `/heal doctor` test asserts the new `assembler = OK` and
 `projection hook = OK` lines, so a wiring regression is visible from the command
 rather than only from a test.
+
+## 3w. The auto-reviewer's unretried call
+
+**The report.** On 2026-11-20 a long session kept losing tool calls to
+`Error: Auto review of tool "bash" failed; its body was not executed:
+auto-review: reviewer ended with error TRANSPORT: …`. The reviewer is the
+auxiliary model call that authorizes each tool call before its body runs.
+
+**What the log shows.** One live session (keshangxian workspace,
+`session-65579c8e…`) on a route that was resetting HTTP/2 streams
+(`NGHTTP2_ENHANCE_YOUR_CALM`):
+
+| caller                   | transport failures | recovered | failed tool calls |
+| ------------------------ | ------------------ | --------- | ----------------- |
+| agent loop's own request | 13 in 11 steps     | 11/11     | —                 |
+| auto-review reviewer     | 6 in 53 tool calls | 0/6       | 6                 |
+
+The failures returned in 4–6 s, i.e. a reset rather than a timeout. The same
+class of failure is not specific to one provider: an `opencode-go` session
+recorded four reviewer failures with `other side closed (UND_ERR_SOCKET)` on the
+same day. The main request recovers because the host retries it; the reviewer
+does not, because `dsh-llm-retry` and the provider's transport budget both hang
+off `agent/request-error`, which only the agent loop dispatches
+(`dsh-agent-loop/lib/index.js:929`), and `experimental-auto-review` calls
+`ctx.llm.stream()` exactly once (`dsh-experimental-auto-review/lib/index.js:494`,
+`:546-556`).
+
+**The fix.** `reviewer-retry.ts`, armed at the seam for `purpose: "auto-review"`
+only: buffer the stream, retry a terminal failure whose code the host already
+treats as transient (`EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`,
+`TRANSPORT`), at most twice with 250 ms → 500 ms backoff, abortable, and capped
+at 1 MiB of buffered output. Every other auxiliary call and every agent-loop
+request keeps the identity pass-through.
+
+**Verification.**
+
+| layer           | test file                     | what is pinned                                                             |
+| --------------- | ----------------------------- | -------------------------------------------------------------------------- |
+| retry mechanics | `test/reviewer-retry.test.ts` | success replay, discard-then-retry, exhaustion, permanent code, abort, cap |
+| seam scoping    | `test/patch.test.ts`          | only `auto-review` is wrapped; every other purpose is returned by identity |
+| config          | `test/config.test.ts`         | default on, explicit off, non-boolean rejected                             |
+| diagnostics     | `test/command.test.ts`        | `reviewer retry = ON/OFF/—` and it never counts as broken wiring           |
+| shipped bundle  | `test/client.test.ts`         | the settings card carries the switch and its two translations              |
+
+The failure mode that matters is covered explicitly: when every attempt fails,
+the last failure chunk is replayed unchanged, so the reviewer still fails closed
+and the tool body does not run.
 
 ## 7. Coverage as a gate
 

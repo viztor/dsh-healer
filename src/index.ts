@@ -21,6 +21,8 @@ import { createMarkerPort, markerRuntimePrototype } from './markers.ts';
 import { PATCH_MARKER, assertSeamIdentity, install, isRecoverableError } from './patch.ts';
 import type { MarkerPort, PatchHandle, PatchTarget } from './patch.ts';
 import { loadLlmModule } from './resolve-harness.ts';
+import { AUTO_REVIEW_PURPOSE, DEFAULT_REVIEWER_RETRY_LIMITS } from './reviewer-retry.ts';
+import type { ReviewerRetryPolicy } from './reviewer-retry.ts';
 import { DEFAULT_RULES } from './rules/index.ts';
 import type { HealableSession, HealerOptions, MessageLike, Rule, RuleConfig } from './types.ts';
 
@@ -305,6 +307,29 @@ export async function applyWith(
 
   const healer: Healer = createHealer(rules, options);
 
+  /**
+   * The reviewer-retry policy.
+   *
+   * `enabled` reads the live mode, not the boot mode: `/heal auto off` must stop
+   * every automatic path, this one included, and `auto on` must rearm them. The
+   * retry is part of automatic recovery, so `check` (audit only) and `off`
+   * (disabled) do not get it — a mode an operator picks to *look* must not
+   * quietly perform network work.
+   */
+  const reviewerRetry: ReviewerRetryPolicy | undefined = config.reviewerRetry
+    ? {
+        purposes: [AUTO_REVIEW_PURPOSE],
+        limits: DEFAULT_REVIEWER_RETRY_LIMITS,
+        enabled: () => currentMode === 'fail-safe' || currentMode === 'heal',
+        onRetry: ({ attempt, code, delayMs }) => {
+          logger.warn(
+            `dsh-healer: retrying the auto-review reviewer after ${code} ` +
+              `(attempt ${attempt}, ${delayMs} ms backoff)`,
+          );
+        },
+      }
+    : undefined;
+
   const handle = install(
     target,
     (messages: readonly MessageLike[]) => {
@@ -320,6 +345,7 @@ export async function applyWith(
     },
     markers,
     () => currentMode,
+    reviewerRetry,
   );
 
   // `install` is handed a mode **getter**, and its own `setMode` writes a
@@ -605,6 +631,10 @@ export async function apply(
       reactiveHook: reactiveHookRegistered,
       projectionHook: unregisterProjectionHook !== undefined,
       projection: projectionAvailable(session),
+      // Reporting the *effective* state, not the configured one: a
+      // `reviewerRetry: true` boot in `check` or `off` mode does not retry.
+      reviewerRetry:
+        liveConfig.reviewerRetry && (handle.mode === 'fail-safe' || handle.mode === 'heal'),
     }),
   };
 

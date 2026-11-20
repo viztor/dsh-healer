@@ -60,6 +60,14 @@ export interface HealDiagnostics {
    * `undefined` when the invocation carries no session to inspect.
    */
   readonly projection?: boolean;
+  /**
+   * Whether a transiently failed auto-review reviewer call is retried.
+   *
+   * `undefined` when the host cannot report it. A configured retry that the
+   * mode gates off reports `false`, which is informational: unlike the wiring
+   * flags, it does not make the install unhealthy.
+   */
+  readonly reviewerRetry?: boolean;
 }
 
 export interface CommandController {
@@ -601,6 +609,11 @@ export function executeHealCommand(
         setting('反应钩子', 'reactive hook', capability(diagnostics.reactiveHook)) +
         setting('投影钩子', 'projection hook', capability(diagnostics.projectionHook)) +
         setting('会话投影', 'session projection', projection) +
+        setting(
+          '评审重试',
+          'reviewer retry',
+          diagnostics.reviewerRetry === undefined ? '—' : diagnostics.reviewerRetry ? 'ON' : 'OFF',
+        ) +
         '\n' +
         (healthy
           ? fact('全部接线就绪', 'all wiring live')
