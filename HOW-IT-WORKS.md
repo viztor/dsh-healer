@@ -227,7 +227,11 @@ hangs off the same event. An auxiliary call emits neither, and
 - **Transient only.** It retries the five codes the host itself treats as
   transient for the agent loop (`EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`,
   `TIMEOUT`, `TRANSPORT`). A protocol violation or a bad credential is surfaced
-  immediately; repeating it would only delay the same answer.
+  immediately; repeating it would only delay the same answer. When the provider
+  states its own back-off (`LlmFailure.providerRetryAfterMs`, from `Retry-After`),
+  that value replaces the local delay — and a request for longer than the 2 s cap
+  is declined rather than retried too early, which is what the host's own policy
+  does for the agent loop.
 - **Bounded and abortable.** Two retries, 250 ms → 500 ms, each cancelled by the
   caller's signal, inside a 60 s wall-clock budget — a `TIMEOUT` attempt may
   already have spent minutes, and retrying it twice would multiply the wait
@@ -917,4 +921,4 @@ instead of the fixture they describe.
 | §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
 | §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
 | §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
-| Every invariant above        | `scripts/mutate.ts` — 80 mutants, each must be caught                                      |
+| Every invariant above        | `scripts/mutate.ts` — 82 mutants, each must be caught                                      |

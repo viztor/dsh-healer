@@ -691,10 +691,26 @@ const MUTATIONS: readonly Mutation[] = [
     caughtBy: 'reviewerRetryStream: stops when the wall-clock budget is spent',
   },
   {
+    name: 'reviewer-retry: ignore a provider retry-after',
+    file: 'src/reviewer-retry.ts',
+    find: '    const waitMs = requested ?? retryDelayMs(attempt + 1, limits);',
+    replace: '    const waitMs = retryDelayMs(attempt + 1, limits);',
+    caughtBy: 'reviewerRetryStream: honours a provider retry-after instead of the local backoff',
+  },
+  {
+    name: 'reviewer-retry: retry too early after a long retry-after',
+    file: 'src/reviewer-retry.ts',
+    find: '    if (requested !== undefined && requested > limits.maxDelayMs) {',
+    replace: '    if (false) {',
+    caughtBy:
+      'reviewerRetryStream: declines a retry when the provider asks for longer than the cap',
+  },
+  {
     name: 'reviewer-retry: replay a failed attempt to the consumer',
     file: 'src/reviewer-retry.ts',
-    find: '    const waitMs = retryDelayMs(attempt + 1, limits);',
-    replace: '    yield* buffered;\n    const waitMs = retryDelayMs(attempt + 1, limits);',
+    find: '    const waitMs = requested ?? retryDelayMs(attempt + 1, limits);',
+    replace:
+      '    yield* buffered;\n    const waitMs = requested ?? retryDelayMs(attempt + 1, limits);',
     caughtBy: 'reviewerRetryStream: discards a transient failure and replays the retried attempt',
   },
   {

@@ -177,8 +177,8 @@ export function isAsyncIterable(value: unknown): value is AsyncIterable<StreamCh
   );
 }
 
-/** The retryable failure code of one chunk, or `undefined` when it is not one. */
-export function retryableFailureCode(chunk: StreamChunk): string | undefined {
+/** The failure record of a terminal error chunk, or `undefined` when it is not one. */
+function terminalFailure(chunk: StreamChunk): Record<string, unknown> | undefined {
   if (chunk.type !== 'finish') return undefined;
   const reason = chunk.reason;
   if (typeof reason !== 'object' || reason === null) return undefined;
@@ -186,9 +186,27 @@ export function retryableFailureCode(chunk: StreamChunk): string | undefined {
   if (record.kind !== 'error') return undefined;
   const failure = record.failure;
   if (typeof failure !== 'object' || failure === null) return undefined;
-  const code = (failure as { code?: unknown }).code;
+  return failure as Record<string, unknown>;
+}
+
+/** The retryable failure code of one chunk, or `undefined` when it is not one. */
+export function retryableFailureCode(chunk: StreamChunk): string | undefined {
+  const code = terminalFailure(chunk)?.code;
   if (typeof code !== 'string') return undefined;
   return RETRYABLE_FAILURE_CODES.includes(code) ? code : undefined;
+}
+
+/**
+ * The provider's own back-off request, when it made one.
+ *
+ * `LlmFailure.providerRetryAfterMs` is populated from a `Retry-After` header. The
+ * host's retry policy honours it for the agent loop; a reviewer retry that
+ * ignored it would come back 250 ms into a limit the provider said lasts
+ * seconds. `undefined` means "use the local backoff".
+ */
+export function retryAfterMsOf(chunk: StreamChunk): number | undefined {
+  const value = terminalFailure(chunk)?.providerRetryAfterMs;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 /** The pause before retry number `attempt` (1-based), capped. */
@@ -262,6 +280,7 @@ export async function* reviewerRetryStream(
     let bufferedBytes = 0;
     let committed = false;
     let terminal = false;
+    let failureChunk: StreamChunk | undefined;
     let failureCode: string | undefined;
     const iterator = open()[Symbol.asyncIterator]();
     try {
@@ -294,7 +313,10 @@ export async function* reviewerRetryStream(
         }
         if (chunk.type === 'finish') {
           terminal = true;
-          if (!committed) failureCode = retryableFailureCode(chunk);
+          if (!committed) {
+            failureChunk = chunk;
+            failureCode = retryableFailureCode(chunk);
+          }
         }
       }
     } finally {
@@ -321,7 +343,18 @@ export async function* reviewerRetryStream(
       yield* buffered;
       return;
     }
-    const waitMs = retryDelayMs(attempt + 1, limits);
+    const requested = failureChunk === undefined ? undefined : retryAfterMsOf(failureChunk);
+    // A provider asking for longer than this layer's cap is not a blip; the host
+    // declines the retry in the same situation rather than come back too early.
+    if (requested !== undefined && requested > limits.maxDelayMs) {
+      yield* buffered;
+      return;
+    }
+    const waitMs = requested ?? retryDelayMs(attempt + 1, limits);
+    if (now() - startedAt + waitMs > limits.maxElapsedMs) {
+      yield* buffered;
+      return;
+    }
     deps.onRetry?.({ attempt: attempt + 1, code: failureCode, delayMs: waitMs });
     if (!(await delay(waitMs, signal))) {
       yield* buffered;

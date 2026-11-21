@@ -4,7 +4,7 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 810 tests (808 passing, 2 skipped), 80/80 mutations caught, upstream
+**Headline: 816 tests (814 passing, 2 skipped), 82/82 mutations caught, upstream
 fix verified against the real harness.** The line and branch figures in §1 were
 measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
 needs `@vitest/coverage-v8`, which is not a dependency of this package).
@@ -31,24 +31,24 @@ most here.
 
 ### 2.1 Coverage
 
-| file                     | line %    | branch %  | funcs %   | residual gap                           |
-| ------------------------ | --------- | --------- | --------- | -------------------------------------- |
-| `src/config.ts`          | 98.59     | 96.66     | 100.00    | the schema-unavailable path            |
-| `src/engine.ts`          | 100.00    | 92.72     | 100.00    | defensive branches                     |
-| `src/index.ts`           | 96.29     | 84.43     | 92.30     | host-wiring failure paths              |
-| `src/markers.ts`         | 100.00    | 87.50     | 100.00    | the non-object marker guard            |
-| `src/narrow.ts`          | 100.00    | 100.00    | 100.00    | —                                      |
-| `src/patch.ts`           | 96.10     | 93.97     | 92.85     | the retried-stream guard               |
-| `src/resolve-harness.ts` | 79.09     | 85.13     | 70.58     | the async scan wrapper (see C9)        |
-| `src/reviewer-retry.ts`  | 98.85     | 93.15     | 100.00    | the unreachable `JSON.stringify` catch |
-| `src/rules/*`            | 100.00    | 93.37     | 100.00    | —                                      |
-| **all (src)**            | **95.93** | **89.38** | **94.03** |                                        |
+| file                     | line %    | branch %  | funcs %   | residual gap                                   |
+| ------------------------ | --------- | --------- | --------- | ---------------------------------------------- |
+| `src/config.ts`          | 98.59     | 96.66     | 100.00    | the schema-unavailable path                    |
+| `src/engine.ts`          | 100.00    | 92.72     | 100.00    | defensive branches                             |
+| `src/index.ts`           | 96.29     | 84.43     | 92.30     | host-wiring failure paths                      |
+| `src/markers.ts`         | 100.00    | 87.50     | 100.00    | the non-object marker guard                    |
+| `src/narrow.ts`          | 100.00    | 100.00    | 100.00    | —                                              |
+| `src/patch.ts`           | 96.10     | 93.97     | 92.85     | the retried-stream guard                       |
+| `src/resolve-harness.ts` | 79.09     | 85.13     | 70.58     | the async scan wrapper (see C9)                |
+| `src/reviewer-retry.ts`  | 100.00    | 93.18     | 100.00    | the `?? 0` fallback and two defensive branches |
+| `src/rules/*`            | 100.00    | 93.37     | 100.00    | —                                              |
+| **all (src)**            | **96.09** | **89.45** | **94.11** |                                                |
 
 Measured with `vp test --coverage` on 2026-11-21. The percentages move with the
 suite and the environment (the harness-resolution branches depend on which DSH
 layout is present); the residual-gap column is the durable part.
 
-### 2.2 Mutation testing — 80/80 caught
+### 2.2 Mutation testing — 82/82 caught
 
 `node scripts/mutate.ts` breaks one invariant at a time in a throwaway copy and
 asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.ts --list` prints
@@ -58,7 +58,7 @@ documents carried three different stale numbers when this was added — 26, 39 a
 for a gate with 46 — because a number in prose is only updated by someone who reads
 it as a number.
 
-The 80 mutants cover:
+The 82 mutants cover:
 
 - **Identity**: returning a copy instead of the input reference; cloning on the
   clean path.
@@ -83,7 +83,8 @@ The 80 mutants cover:
 - **The narrowing helpers and the config guards.**
 - **The reviewer retry**: retrying a permanent failure, retrying past the retry
   count, retrying an aborted call, ignoring the buffer cap, ignoring the
-  wall-clock budget, replaying a failed attempt to the consumer, wrapping every
+  wall-clock budget, ignoring a provider retry-after, retrying too early after a
+  long retry-after, replaying a failed attempt to the consumer, wrapping every
   auxiliary purpose instead of the named one, and retrying a prepared
   single-dispatch call.
 
@@ -1110,8 +1111,10 @@ off `agent/request-error`, which only the agent loop dispatches
 **The fix.** `reviewer-retry.ts`, armed at the seam for `purpose: "auto-review"`
 only: buffer the stream, retry a terminal failure whose code the host already
 treats as transient (`EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`,
-`TRANSPORT`), at most twice with 250 ms → 500 ms backoff, abortable, inside a
-60 s wall-clock budget, and capped at 1 MiB of buffered output. Every other auxiliary call and every agent-loop
+`TRANSPORT`), at most twice with 250 ms → 500 ms backoff (or the provider's own
+`Retry-After` when it states one, declining a request longer than the cap),
+abortable, inside a 60 s wall-clock budget, and capped at 1 MiB of buffered
+output. Every other auxiliary call and every agent-loop
 request keeps the identity pass-through.
 
 **Verification.**

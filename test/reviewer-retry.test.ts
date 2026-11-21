@@ -16,6 +16,7 @@ import {
   isAsyncIterable,
   RETRYABLE_FAILURE_CODES,
   retryableFailureCode,
+  retryAfterMsOf,
   retryDelayMs,
   reviewerRetryStream,
   wait,
@@ -32,9 +33,9 @@ function finishOk(): StreamChunk {
   return { type: 'finish', reason: { kind: 'completed' } };
 }
 
-/** A terminal error chunk with the given failure code. */
-function finishErr(code: string): StreamChunk {
-  return { type: 'finish', reason: { kind: 'error', failure: { code, message: code } } };
+/** A terminal error chunk with the given failure code and optional failure fields. */
+function finishErr(code: string, extra: Record<string, unknown> = {}): StreamChunk {
+  return { type: 'finish', reason: { kind: 'error', failure: { code, message: code, ...extra } } };
 }
 
 /** A stream that yields the scripted chunks and records whether it was closed. */
@@ -155,6 +156,28 @@ describe('retryableFailureCode', () => {
       retryableFailureCode({ type: 'finish', reason: { kind: 'error', failure: { code: 7 } } }),
       undefined,
     );
+  });
+});
+
+describe('retryAfterMsOf', () => {
+  it('reads a positive provider back-off request', () => {
+    assert.equal(retryAfterMsOf(finishErr('RATE_LIMIT', { providerRetryAfterMs: 1_200 })), 1_200);
+  });
+
+  it('ignores a missing, non-numeric, or non-positive value', () => {
+    assert.equal(retryAfterMsOf(finishErr('RATE_LIMIT')), undefined);
+    assert.equal(
+      retryAfterMsOf(finishErr('RATE_LIMIT', { providerRetryAfterMs: '1200' })),
+      undefined,
+    );
+    assert.equal(retryAfterMsOf(finishErr('RATE_LIMIT', { providerRetryAfterMs: 0 })), undefined);
+    assert.equal(retryAfterMsOf(finishErr('RATE_LIMIT', { providerRetryAfterMs: -1 })), undefined);
+    assert.equal(
+      retryAfterMsOf(finishErr('RATE_LIMIT', { providerRetryAfterMs: Number.NaN })),
+      undefined,
+    );
+    assert.equal(retryAfterMsOf(finishOk()), undefined);
+    assert.equal(retryAfterMsOf(delta('hi')), undefined);
   });
 });
 
@@ -311,6 +334,74 @@ describe('reviewerRetryStream', () => {
     );
     assert.deepEqual(chunks, [finishErr('TIMEOUT')]);
     assert.equal(script.opens(), 1);
+  });
+
+  it('honours a provider retry-after instead of the local backoff', async () => {
+    const script = attempts(
+      [finishErr('RATE_LIMIT', { providerRetryAfterMs: 1_200 })],
+      [finishOk()],
+    );
+    const delays: number[] = [];
+    const chunks = await collect(
+      reviewerRetryStream(script.open, undefined, limits(), {
+        delay: async (ms) => {
+          delays.push(ms);
+          return true;
+        },
+      }),
+    );
+    assert.deepEqual(chunks, [finishOk()]);
+    assert.deepEqual(delays, [1_200], 'the provider asked for 1.2 s, not the 1 ms base');
+    assert.equal(script.opens(), 2);
+  });
+
+  it('declines a retry when the provider asks for longer than the cap', async () => {
+    const script = attempts(
+      [finishErr('RATE_LIMIT', { providerRetryAfterMs: 10_000 })],
+      [finishOk()],
+    );
+    const chunks = await collect(
+      reviewerRetryStream(script.open, undefined, limits({ maxDelayMs: 2_000 }), {
+        delay: async () => {
+          throw new Error('a retry-after above the cap must not be retried');
+        },
+      }),
+    );
+    assert.deepEqual(chunks, [finishErr('RATE_LIMIT', { providerRetryAfterMs: 10_000 })]);
+    assert.equal(script.opens(), 1);
+  });
+
+  it('stops when the backoff would cross the wall-clock budget', async () => {
+    // 59.9 s spent and a 200 ms backoff: the retry itself would overrun the
+    // budget, so the failure is replayed without waiting.
+    const script = attempts([finishErr('TRANSPORT')], [delta('never')]);
+    const clock = [0, 59_900];
+    let reads = 0;
+    const chunks = await collect(
+      reviewerRetryStream(script.open, undefined, limits({ baseDelayMs: 200 }), {
+        delay: async () => {
+          throw new Error('the backoff must not run when it would overrun the budget');
+        },
+        now: () => clock[Math.min(reads++, clock.length - 1)]!,
+      }),
+    );
+    assert.deepEqual(chunks, [finishErr('TRANSPORT')]);
+    assert.equal(script.opens(), 1);
+  });
+
+  it('treats a non-serialisable chunk as zero bytes', async () => {
+    // The size estimate falls back to a cheap length; a chunk that cannot be
+    // stringified must not throw inside the buffer accounting.
+    const cyclic: Record<string, unknown> = { type: 'delta' };
+    cyclic['self'] = cyclic;
+    const script = attempts([cyclic as StreamChunk, finishOk()]);
+    const chunks = await collect(
+      reviewerRetryStream(script.open, undefined, limits({ maxBufferedBytes: 1 }), {
+        delay: async () => true,
+      }),
+    );
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0], cyclic);
   });
 
   it('stops when the backoff is interrupted by an abort', async () => {

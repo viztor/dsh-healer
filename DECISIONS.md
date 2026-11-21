@@ -803,9 +803,11 @@ auxiliary call alone.**
 one the host itself retries for the agent loop (`EMPTY_RESPONSE`, `RATE_LIMIT`,
 `SERVER`, `TIMEOUT`, `TRANSPORT`), the seam discards the attempt and reopens it —
 twice, with a 250 ms → 500 ms backoff, cancelled by the caller's signal, inside a
-60 s wall-clock budget, and only while the mode is `fail-safe` or `heal`. Chunks are buffered until an attempt
-finishes (capped at 1 MiB) so a retry can never duplicate output the consumer has
-already seen. Every other auxiliary purpose — session titles, compaction — and
+60 s wall-clock budget, and only while the mode is `fail-safe` or `heal`. A provider-stated back-off (`providerRetryAfterMs`, from `Retry-After`) replaces
+the local delay, and a request for longer than the cap is declined instead of
+retried too early — the same rule the host's agent-loop policy applies. Chunks
+are buffered until an attempt finishes (capped at 1 MiB) so a retry can never
+duplicate output the consumer has already seen. Every other auxiliary purpose — session titles, compaction — and
 every agent-loop request keep the identity pass-through.
 
 **Why:** the reviewer is the one auxiliary call whose failure fails a tool call.
