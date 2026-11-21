@@ -684,6 +684,13 @@ const MUTATIONS: readonly Mutation[] = [
     caughtBy: 'reviewerRetryStream: commits to an attempt once the buffer cap is crossed',
   },
   {
+    name: 'reviewer-retry: ignore the wall-clock budget',
+    file: 'src/reviewer-retry.ts',
+    find: '    if (now() - startedAt >= limits.maxElapsedMs) {',
+    replace: '    if (false) {',
+    caughtBy: 'reviewerRetryStream: stops when the wall-clock budget is spent',
+  },
+  {
     name: 'reviewer-retry: replay a failed attempt to the consumer',
     file: 'src/reviewer-retry.ts',
     find: '    const waitMs = retryDelayMs(attempt + 1, limits);',

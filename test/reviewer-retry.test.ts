@@ -160,7 +160,13 @@ describe('retryableFailureCode', () => {
 
 describe('retryDelayMs', () => {
   it('doubles from the base and stops at the cap', () => {
-    const base = { maxRetries: 2, baseDelayMs: 250, maxDelayMs: 2_000, maxBufferedBytes: 1 };
+    const base = {
+      maxRetries: 2,
+      baseDelayMs: 250,
+      maxDelayMs: 2_000,
+      maxBufferedBytes: 1,
+      maxElapsedMs: 60_000,
+    };
     assert.equal(retryDelayMs(1, base), 250);
     assert.equal(retryDelayMs(2, base), 500);
     assert.equal(retryDelayMs(3, base), 1_000);
@@ -286,6 +292,24 @@ describe('reviewerRetryStream', () => {
       }),
     );
     assert.deepEqual(chunks, [finishErr('TRANSPORT')]);
+    assert.equal(script.opens(), 1);
+  });
+
+  it('stops when the wall-clock budget is spent', async () => {
+    // A 300 s idle timeout must not be retried twice: the first attempt has
+    // already spent more than the budget.
+    const script = attempts([finishErr('TIMEOUT')], [delta('never')]);
+    const clock = [0, 60_001];
+    let reads = 0;
+    const chunks = await collect(
+      reviewerRetryStream(script.open, undefined, limits(), {
+        delay: async () => {
+          throw new Error('the backoff must not run after the budget is spent');
+        },
+        now: () => clock[Math.min(reads++, clock.length - 1)]!,
+      }),
+    );
+    assert.deepEqual(chunks, [finishErr('TIMEOUT')]);
     assert.equal(script.opens(), 1);
   });
 

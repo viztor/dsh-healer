@@ -4,7 +4,7 @@ Every number here was produced by a command in §6, not estimated. The point of
 this document is the third column: a suite that silently omits a check reads as
 "verified" when it is not, so the limits are named rather than hidden.
 
-**Headline: 809 tests (807 passing, 2 skipped), 79/79 mutations caught, upstream
+**Headline: 810 tests (808 passing, 2 skipped), 80/80 mutations caught, upstream
 fix verified against the real harness.** The line and branch figures in §1 were
 measured on the earlier 676-test suite; `vp test --coverage` reproduces them (it
 needs `@vitest/coverage-v8`, which is not a dependency of this package).
@@ -40,15 +40,15 @@ most here.
 | `src/narrow.ts`          | 100.00    | 100.00    | 100.00    | —                                      |
 | `src/patch.ts`           | 96.10     | 93.97     | 92.85     | the retried-stream guard               |
 | `src/resolve-harness.ts` | 79.09     | 85.13     | 70.58     | the async scan wrapper (see C9)        |
-| `src/reviewer-retry.ts`  | 98.78     | 92.75     | 100.00    | the unreachable `JSON.stringify` catch |
+| `src/reviewer-retry.ts`  | 98.85     | 93.15     | 100.00    | the unreachable `JSON.stringify` catch |
 | `src/rules/*`            | 100.00    | 93.37     | 100.00    | —                                      |
-| **all (src)**            | **95.91** | **89.33** | **94.03** |                                        |
+| **all (src)**            | **95.93** | **89.38** | **94.03** |                                        |
 
 Measured with `vp test --coverage` on 2026-11-21. The percentages move with the
 suite and the environment (the harness-resolution branches depend on which DSH
 layout is present); the residual-gap column is the durable part.
 
-### 2.2 Mutation testing — 79/79 caught
+### 2.2 Mutation testing — 80/80 caught
 
 `node scripts/mutate.ts` breaks one invariant at a time in a throwaway copy and
 asserts the suite goes red. The mutant count is **checked, not just stated**: `scripts/mutate.ts --list` prints
@@ -58,7 +58,7 @@ documents carried three different stale numbers when this was added — 26, 39 a
 for a gate with 46 — because a number in prose is only updated by someone who reads
 it as a number.
 
-The 79 mutants cover:
+The 80 mutants cover:
 
 - **Identity**: returning a copy instead of the input reference; cloning on the
   clean path.
@@ -81,10 +81,11 @@ The 79 mutants cover:
   an answered call as orphaned (the immediate window), and dropping the whole
   message instead of just the call blocks.
 - **The narrowing helpers and the config guards.**
-- **The reviewer retry**: retrying a permanent failure, retrying past the budget,
-  retrying an aborted call, ignoring the buffer cap, replaying a failed attempt to
-  the consumer, wrapping every auxiliary purpose instead of the named one, and
-  retrying a prepared single-dispatch call.
+- **The reviewer retry**: retrying a permanent failure, retrying past the retry
+  count, retrying an aborted call, ignoring the buffer cap, ignoring the
+  wall-clock budget, replaying a failed attempt to the consumer, wrapping every
+  auxiliary purpose instead of the named one, and retrying a prepared
+  single-dispatch call.
 
 The four mutants this pass added, by name: `rule/tool-call-order: treat a standard
 text-then-calls turn as interleaved`, `rule/tool-call-order: drop the interleaved
@@ -1109,8 +1110,8 @@ off `agent/request-error`, which only the agent loop dispatches
 **The fix.** `reviewer-retry.ts`, armed at the seam for `purpose: "auto-review"`
 only: buffer the stream, retry a terminal failure whose code the host already
 treats as transient (`EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`,
-`TRANSPORT`), at most twice with 250 ms → 500 ms backoff, abortable, and capped
-at 1 MiB of buffered output. Every other auxiliary call and every agent-loop
+`TRANSPORT`), at most twice with 250 ms → 500 ms backoff, abortable, inside a
+60 s wall-clock budget, and capped at 1 MiB of buffered output. Every other auxiliary call and every agent-loop
 request keeps the identity pass-through.
 
 **Verification.**

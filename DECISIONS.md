@@ -802,8 +802,8 @@ auxiliary call alone.**
 `auto-review`. When that stream ends in a terminal `finish` whose failure code is
 one the host itself retries for the agent loop (`EMPTY_RESPONSE`, `RATE_LIMIT`,
 `SERVER`, `TIMEOUT`, `TRANSPORT`), the seam discards the attempt and reopens it —
-twice, with a 250 ms → 500 ms backoff, cancelled by the caller's signal, and only
-while the mode is `fail-safe` or `heal`. Chunks are buffered until an attempt
+twice, with a 250 ms → 500 ms backoff, cancelled by the caller's signal, inside a
+60 s wall-clock budget, and only while the mode is `fail-safe` or `heal`. Chunks are buffered until an attempt
 finishes (capped at 1 MiB) so a retry can never duplicate output the consumer has
 already seen. Every other auxiliary purpose — session titles, compaction — and
 every agent-loop request keep the identity pass-through.
@@ -857,6 +857,9 @@ that event, which is the entire reason it has no retry today.
 with exponential backoff because a turn can wait; an auxiliary call sits in front
 of a tool call, so three attempts bounded to about a second of waiting is the
 right cost, and it keeps the original failure prompt when the route is truly down.
+The wall-clock budget exists because a `TIMEOUT` is not a blip: the pi-ai adapter
+idles for 300 s, so retrying it twice would turn one tool call into a
+quarter-hour wait. A slow attempt consumes the budget and the failure is replayed.
 
 ---
 

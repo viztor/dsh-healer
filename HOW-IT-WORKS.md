@@ -229,9 +229,12 @@ hangs off the same event. An auxiliary call emits neither, and
   `TIMEOUT`, `TRANSPORT`). A protocol violation or a bad credential is surfaced
   immediately; repeating it would only delay the same answer.
 - **Bounded and abortable.** Two retries, 250 ms → 500 ms, each cancelled by the
-  caller's signal. The chunks are buffered until an attempt finishes, because a
-  retry after the consumer has seen a chunk would duplicate output; the buffer is
-  capped at 1 MiB, past which the attempt is committed and never replayed.
+  caller's signal, inside a 60 s wall-clock budget — a `TIMEOUT` attempt may
+  already have spent minutes, and retrying it twice would multiply the wait
+  instead of shortening it. The chunks are buffered until an attempt finishes,
+  because a retry after the consumer has seen a chunk would duplicate output; the
+  buffer is capped at 1 MiB, past which the attempt is committed and never
+  replayed.
 
 When every attempt fails, the last failure chunk is replayed unchanged, so the
 reviewer still fails closed: the tool body does not run. The layer removes a
@@ -914,4 +917,4 @@ instead of the fixture they describe.
 | §8 lifecycle                 | `test/loader.test.ts` (real cordis `Context`), `test/markers.test.ts`                      |
 | §8.4 resolution              | `test/resolve-harness.test.ts`                                                             |
 | §11 failure modes            | `test/patch.test.ts`, `test/plugin.test.ts`, `test/markers.test.ts`                        |
-| Every invariant above        | `scripts/mutate.ts` — 79 mutants, each must be caught                                      |
+| Every invariant above        | `scripts/mutate.ts` — 80 mutants, each must be caught                                      |

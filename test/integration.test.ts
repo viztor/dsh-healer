@@ -344,7 +344,13 @@ describe('integration: real LlmRuntime seam', { skip: harness === undefined }, (
 
   const reviewerPolicy = {
     purposes: ['auto-review'],
-    limits: { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1, maxBufferedBytes: 1_024 },
+    limits: {
+      maxRetries: 1,
+      baseDelayMs: 1,
+      maxDelayMs: 1,
+      maxBufferedBytes: 1_024,
+      maxElapsedMs: 60_000,
+    },
     enabled: () => true,
   } as const;
 

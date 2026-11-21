@@ -59,6 +59,12 @@ export default defineConfig({
     // own module registry. Turning this off for speed would make those pass for
     // the wrong reason.
     isolate: true,
+    coverage: {
+      // `bundle.test.ts` loads the built `lib/index.js` on purpose — it is the
+      // artifact the host loads — but generated code must not move the source
+      // coverage numbers or appear in the report. The source is what is measured.
+      exclude: ['lib/**'],
+    },
   },
   staged: {
     // Runs on the files Git has staged, via `.vite-hooks/pre-commit`. Format and

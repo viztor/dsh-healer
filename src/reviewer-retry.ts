@@ -98,6 +98,15 @@ export interface ReviewerRetryLimits {
   readonly maxDelayMs: number;
   /** Stop buffering (and therefore retrying) past this many bytes. */
   readonly maxBufferedBytes: number;
+  /**
+   * Wall-clock budget for the whole retry loop.
+   *
+   * A `TIMEOUT` failure may already have spent minutes in one attempt (the
+   * pi-ai adapter's idle timeout is 300 s); retrying it twice would turn one
+   * tool call into a quarter-hour wait. The budget is checked before each retry,
+   * so a slow first attempt consumes it and the failure is replayed instead.
+   */
+  readonly maxElapsedMs: number;
 }
 
 /**
@@ -114,6 +123,7 @@ export const DEFAULT_REVIEWER_RETRY_LIMITS: ReviewerRetryLimits = Object.freeze(
   baseDelayMs: 250,
   maxDelayMs: 2_000,
   maxBufferedBytes: 1_048_576,
+  maxElapsedMs: 60_000,
 });
 
 /** One retry decision, for the host's log. */
@@ -145,6 +155,8 @@ export interface ReviewerRetryDeps {
   readonly delay?: (ms: number, signal: AbortSignalLike | undefined) => Promise<boolean>;
   /** Called before each retry, for the host's log. */
   readonly onRetry?: (attempt: RetryAttempt) => void;
+  /** Clock injection, so the wall-clock budget is testable without waiting. */
+  readonly now?: () => number;
 }
 
 /** Narrow a value to the abort-signal shape, or `undefined`. */
@@ -243,6 +255,8 @@ export async function* reviewerRetryStream(
   deps: ReviewerRetryDeps = {},
 ): AsyncGenerator<StreamChunk, void, undefined> {
   const delay = deps.delay ?? wait;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
   for (let attempt = 0; ; attempt += 1) {
     const buffered: StreamChunk[] = [];
     let bufferedBytes = 0;
@@ -294,6 +308,12 @@ export async function* reviewerRetryStream(
       return;
     }
     if (signal?.aborted === true) {
+      yield* buffered;
+      return;
+    }
+    if (now() - startedAt >= limits.maxElapsedMs) {
+      // A slow attempt (a 300 s idle timeout, say) has already spent the
+      // budget; another round-trip would multiply the user's wait, not shorten it.
       yield* buffered;
       return;
     }
