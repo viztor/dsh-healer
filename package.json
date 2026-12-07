@@ -1,6 +1,6 @@
 {
   "name": "dsh-healer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Repairs malformed tool-call blocks in the outbound DSH model request, so one degenerate generation cannot permanently poison a session.",
   "keywords": [
     "cordis",
