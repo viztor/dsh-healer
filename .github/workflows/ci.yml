@@ -41,6 +41,9 @@ jobs:
       - name: Format and lint
         run: vp check
 
+      - name: Dead code (knip)
+        run: vp run check:dead-code
+
       - name: Typecheck src
         run: vp run typecheck:src
 

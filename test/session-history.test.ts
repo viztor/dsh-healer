@@ -23,7 +23,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'vite-plus/test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveInstalledEntry } from '../src/resolve-harness.ts';
 import type { StoreFs } from '../src/resolve-harness.ts';
@@ -194,34 +194,60 @@ describe('session-history · agreement with the harness projection', () => {
    * history it read 2,333, silently dropping ten system messages. Every message it
    * did read was byte-identical, which is exactly why nothing caught it.
    */
+  /** The two harness functions this file compares its mirror against. */
+  interface HarnessProjection {
+    readonly foldSurface: (events: unknown[]) => {
+      readonly projectedMessages: Map<number, unknown>;
+    };
+    readonly deriveEventMessage: (event: unknown, projected: Map<number, unknown>) => unknown;
+  }
+
+  /** Import a module specifier, or `undefined` when it does not exist here. */
+  async function tryImport(specifier: string): Promise<Record<string, unknown> | undefined> {
+    try {
+      return (await import(specifier)) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
-   * Resolve `@deepseek-ai/dsh-session` the same portable way the plugin resolves
-   * `dsh-llm`: an explicit override, then a normal resolution, then a bounded scan
-   * of the pnpm stores.
+   * Every place the harness projection may live, in preference order.
    *
-   * The first version of this helper stopped after the normal resolution, which
-   * made it *weaker* than its neighbours: on a clean checkout with no `NODE_PATH`
-   * the store scan finds the harness and every other harness-dependent test runs,
-   * while this one failed. Two resolvers with different reach is how a suite ends
-   * up disagreeing with itself.
+   * The two published DSH channels export the same two functions from different
+   * modules, so a single hard-coded import cannot cover both:
+   *
+   *   - `foldSurface` moved on the 0.2.3 line. The 0.2.2 rc channel exports it
+   *     from the `@deepseek-ai/dsh-session/surface` subpath; 0.2.3-alpha.4 moved
+   *     it to `@deepseek-ai/dsh-session-store`, and `dsh-session` no longer
+   *     publishes `/surface` at all (it is a library now, not the plugin).
+   *   - `deriveEventMessage` stays on `@deepseek-ai/dsh-session` (and is
+   *     re-exported from `/surface` on the rc channel).
+   *
+   * The first version of this helper stopped after one normal resolution, which
+   * made it *weaker* than its neighbours: on a clean checkout with no
+   * `NODE_PATH` the store scan finds the harness and every other
+   * harness-dependent test runs, while this one failed. So the same three
+   * layers apply here — an explicit override, a normal resolution of each
+   * package that may own the function, then a bounded scan of the pnpm stores.
    */
-  async function loadHarness(): Promise<Record<string, unknown> | undefined> {
+  async function* harnessProjectionModules(): AsyncGenerator<Record<string, unknown>> {
     const override = process.env.DSH_SESSION_MODULE;
     if (override !== undefined && override.length > 0) {
-      try {
-        return (await import(override)) as Record<string, unknown>;
-      } catch {
-        // fall through to the portable paths
-      }
+      const module = await tryImport(override);
+      if (module !== undefined) yield module;
     }
 
-    try {
-      const { createRequire } = await import('node:module');
-      return (await import(
-        createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')
-      )) as Record<string, unknown>;
-    } catch {
-      // not installed beside this package; try the stores
+    for (const specifier of [
+      // 0.2.3-alpha.4 and later: the plugin/export carrier of the surface fold.
+      '@deepseek-ai/dsh-session-store',
+      // 0.2.2 rc channel: the subpath that carried the fold before the split.
+      '@deepseek-ai/dsh-session/surface',
+      // Both channels: the event-to-message projection.
+      '@deepseek-ai/dsh-session',
+    ]) {
+      const module = await tryImport(specifier);
+      if (module !== undefined) yield module;
     }
 
     const { existsSync, readdirSync } = await import('node:fs');
@@ -231,17 +257,39 @@ describe('session-history · agreement with the harness projection', () => {
       exists: (path) => existsSync(path),
       join: (...parts) => join(...parts),
     };
-    const found = resolveInstalledEntry(
-      '@deepseek-ai/dsh-session',
-      'lib/index.js',
-      storeFs,
-      homedir(),
-    );
-    if (found !== undefined) {
-      try {
-        return (await import(found)) as Record<string, unknown>;
-      } catch {
-        return undefined;
+    for (const [packageName, inner] of [
+      ['@deepseek-ai/dsh-session-store', 'lib/index.js'],
+      ['@deepseek-ai/dsh-session', 'lib/types/surface.js'],
+      ['@deepseek-ai/dsh-session', 'lib/index.js'],
+    ] as const) {
+      const found = resolveInstalledEntry(packageName, inner, storeFs, homedir());
+      if (found === undefined) continue;
+      const module = await tryImport(pathToFileURL(found).href);
+      if (module !== undefined) yield module;
+    }
+  }
+
+  /**
+   * Resolve both projection functions, taking each from the first module that
+   * exports it.
+   *
+   * Combining them by name rather than taking one module means an override that
+   * points at a module carrying only one of the two still contributes the other
+   * from the installed harness. Neither function may be substituted with a local
+   * reimplementation — that is the mirror this test exists to check.
+   */
+  async function loadHarnessProjection(): Promise<HarnessProjection | undefined> {
+    let foldSurface: HarnessProjection['foldSurface'] | undefined;
+    let deriveEventMessage: HarnessProjection['deriveEventMessage'] | undefined;
+    for await (const module of harnessProjectionModules()) {
+      if (foldSurface === undefined && typeof module.foldSurface === 'function') {
+        foldSurface = module.foldSurface as HarnessProjection['foldSurface'];
+      }
+      if (deriveEventMessage === undefined && typeof module.deriveEventMessage === 'function') {
+        deriveEventMessage = module.deriveEventMessage as HarnessProjection['deriveEventMessage'];
+      }
+      if (foldSurface !== undefined && deriveEventMessage !== undefined) {
+        return { foldSurface, deriveEventMessage };
       }
     }
     return undefined;
@@ -259,7 +307,7 @@ describe('session-history · agreement with the harness projection', () => {
   });
 
   it('matches the harness event-for-event, when the harness is installed', async () => {
-    const harness = await loadHarness();
+    const harness = await loadHarnessProjection();
     if (harness === undefined) {
       // Same contract as the other harness-dependent tests: name what did not run.
       assert.ok(
@@ -270,13 +318,7 @@ describe('session-history · agreement with the harness projection', () => {
       return;
     }
 
-    const foldSurface = harness.foldSurface as (events: unknown[]) => {
-      projectedMessages: Map<number, unknown>;
-    };
-    const deriveEventMessage = harness.deriveEventMessage as (
-      event: unknown,
-      projected: Map<number, unknown>,
-    ) => unknown;
+    const { foldSurface, deriveEventMessage } = harness;
 
     const parsed = shapes
       .split('\n')

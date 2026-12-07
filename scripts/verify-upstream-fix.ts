@@ -75,8 +75,24 @@ function findPackage(): string | undefined {
   return entry === undefined ? undefined : dirname(dirname(dirname(entry)));
 }
 
-/** The packages the assembler imports by bare specifier. */
-const DEPENDENCIES = ['dsh-brand', 'dsh-util-values', 'dsh-util-crypto', 'dsh-timeout'];
+/**
+ * The packages the assembler reaches by bare specifier, directly or through a
+ * re-export.
+ *
+ * `dsh-error` is the 0.2.3 line's addition: `message.js` re-exports
+ * `request-images.js`, which imports `./error.js`, which imports
+ * `@deepseek-ai/dsh-error` — a peer of `dsh-llm` rather than a dependency. The
+ * sandbox therefore has to link it beside the copy, or importing the assembler
+ * fails before the defect can be reproduced. On the 0.2.2 rc line the re-export
+ * chain does not reach it, and the `existsSync` guard keeps this list safe there.
+ */
+const DEPENDENCIES = [
+  'dsh-brand',
+  'dsh-util-values',
+  'dsh-util-crypto',
+  'dsh-timeout',
+  'dsh-error',
+];
 
 const installed = findPackage();
 if (installed === undefined) {
